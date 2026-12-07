@@ -19,7 +19,7 @@ FROM docker.io/nvidia/cuda:12.9.0-base-ubuntu24.04
 # zlib is a required dependency of AlphaFold 3.
 RUN apt-get update --quiet \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --quiet \
-       ca-certificates git wget gcc g++ make zlib1g-dev zstd \
+       ca-certificates git wget gcc g++ make zlib1g-dev zstd parallel jq \
        python3.12 python3.12-venv python3.12-dev \
     && rm -rf /var/lib/apt/lists/*
 
