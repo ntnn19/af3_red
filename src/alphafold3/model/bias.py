@@ -1,10 +1,15 @@
 """Module for AF3_ReD."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import jax
 import jax.numpy as jnp
 import numpy as np
-from alphafold3.model import features
-from alphafold3.model import model
+
+if TYPE_CHECKING:
+    from alphafold3.model import features
 
 def pad_positions(positions: jnp.ndarray, max_len: int) -> jnp.ndarray:
     N = positions.shape[0]
@@ -139,6 +144,8 @@ def smooth_diffs(diffs: jnp.ndarray, chain_id: jnp.ndarray, n: int) -> jnp.ndarr
     for offset in range(-n, n+1):
 
         k = abs(offset)
+        if k >= N_res and offset != 0:
+            continue
         if offset > 0:
             chain_id_neighbor = jnp.concatenate([jnp.zeros(k, dtype=chain_id.dtype), chain_id[:-k]])
             pad = jnp.zeros((N_bias, k, C), dtype=diffs.dtype)
@@ -180,6 +187,7 @@ def bias_grad(
     sigma : float,
     weight : float,
     bias_tmin : float,
+    reference_residue_mask: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """
     Calculate biasing forces.
@@ -201,7 +209,16 @@ def bias_grad(
       grad: biasing forces, shape (N_res, 24, 3)
     """
 
-    num_ca = jnp.sum(ca_mask)
+    if bias_positions.shape[0] == 0:
+        return jnp.zeros_like(positions)
+    if reference_residue_mask is not None:
+        return _masked_bias_grad(
+            positions, bias_positions, mask, ca_mask, bias_mask, chain_id,
+            noise_level, n_smooth, sigma, weight, bias_tmin,
+            reference_residue_mask,
+        )
+
+    num_ca = jnp.maximum(jnp.sum(ca_mask), 1)
 
     # Broadcast masks
     valid = broadcast_mask(mask, bias_mask)
@@ -235,6 +252,7 @@ def get_rmsd(
     bias_positions: jnp.ndarray,  # (N_bias, N_res, 24, 3)
     ca_mask: jnp.ndarray,         # (N_res, 24), bool
     bias_mask: jnp.ndarray,       # (N_bias,), bool
+    reference_residue_mask: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """
     Calculare RMSD between multiple bias_positions and a current positions.
@@ -249,7 +267,16 @@ def get_rmsd(
       rmsd: RMSD values, shape (N_bias,)
     """
 
-    num_ca = jnp.sum(ca_mask)
+    if bias_positions.shape[0] == 0:
+        return jnp.zeros((0,), dtype=positions.dtype)
+    if reference_residue_mask is not None:
+        _, msd, _, active = _masked_reference_diffs(
+            positions, bias_positions, ca_mask, bias_mask,
+            reference_residue_mask,
+        )
+        return jnp.where(active, jnp.sqrt(jnp.maximum(msd, 0)), jnp.inf)
+
+    num_ca = jnp.maximum(jnp.sum(ca_mask), 1)
 
     # Broadcast masks
     ca_valid = broadcast_mask(ca_mask, bias_mask)
@@ -262,3 +289,99 @@ def get_rmsd(
     msd = jnp.sum(diffs**2, axis=(1,2,3)) / num_ca # (N_bias,)
 
     return jnp.sqrt(msd)
+
+
+def _masked_reference_diffs(
+    positions, bias_positions, ca_mask, bias_mask, reference_residue_mask
+):
+    """Proper-rotation fits with a separate overlap and centroid per reference.
+
+    Inactive references never influence another reference's fit. Missing atoms
+    are selected with where(), not multiplication, so invalid/padded values
+    cannot enter centroids or covariance matrices.
+    """
+    valid = (
+        ca_mask[None, :, :].astype(bool)
+        & reference_residue_mask[:, :, None].astype(bool)
+        & bias_mask[:, None, None].astype(bool)
+    )
+    count = jnp.sum(valid, axis=(1, 2))
+    normalizer = jnp.maximum(count, 1).astype(positions.dtype)
+    current = jnp.broadcast_to(positions, bias_positions.shape)
+    current_center = (
+        jnp.sum(jnp.where(valid[..., None], current, 0), axis=(1, 2))
+        / normalizer[:, None]
+    )
+    reference_center = (
+        jnp.sum(jnp.where(valid[..., None], bias_positions, 0), axis=(1, 2))
+        / normalizer[:, None]
+    )
+    current_centered = jnp.where(
+        valid[..., None], current - current_center[:, None, None, :], 0
+    )
+    reference_centered = jnp.where(
+        valid[..., None],
+        bias_positions - reference_center[:, None, None, :],
+        0,
+    )
+    covariance = jnp.einsum(
+        'rtai,rtaj->rij', reference_centered, current_centered
+    )
+    u, _, vh = jnp.linalg.svd(covariance, full_matrices=False)
+    # Enforce a proper rotation (no reflection).
+    sign = jnp.where(jnp.linalg.det(u @ vh) < 0, -1.0, 1.0)
+    correction = jnp.stack(
+        (jnp.ones_like(sign), jnp.ones_like(sign), sign), axis=-1
+    )
+    rotation = (u * correction[:, None, :]) @ vh
+    fitted = (
+        jnp.einsum('rtai,rij->rtaj', reference_centered, rotation)
+        + current_center[:, None, None, :]
+    )
+    diffs = jnp.where(valid[..., None], current - fitted, 0)
+    msd = jnp.sum(diffs**2, axis=(1, 2, 3)) / normalizer
+    active = bias_mask.astype(bool) & (count >= 3)
+    return diffs, msd, normalizer, active
+
+
+def _masked_bias_grad(
+    positions, bias_positions, mask, ca_mask, bias_mask, chain_id,
+    noise_level, n_smooth, sigma, weight, bias_tmin, reference_residue_mask,
+):
+    """The existing repulsive update with coverage-aware fits and smoothing."""
+    diffs, msd, normalizer, active = _masked_reference_diffs(
+        positions, bias_positions, ca_mask, bias_mask, reference_residue_mask
+    )
+    covered = (
+        reference_residue_mask.astype(bool)
+        & jnp.any(ca_mask.astype(bool), axis=-1)[None, :]
+    )
+    ca_diffs = jnp.sum(diffs, axis=2)
+    previous_covered = jnp.pad(covered[:, :-1], ((0, 0), (1, 0)))
+    previous_chain = jnp.pad(chain_id[:-1], (1, 0))
+    segment_start = covered & (
+        ~previous_covered | (chain_id != previous_chain)[None, :]
+    )
+    # A gap splits a smoothing segment even when the chain ID is unchanged.
+    reference_chain_ids = jnp.where(
+        covered, jnp.cumsum(segment_start, axis=1), 0
+    )
+    smooth_one = lambda d, c: smooth_diffs(d[None, ...], c, n_smooth)[0]
+    smoothed = jax.vmap(smooth_one)(ca_diffs, reference_chain_ids)
+    # Missing/excluded residues neither contribute to nor receive a force.
+    smoothed = jnp.where(covered[..., None], smoothed, 0)
+    width_squared = (sigma + noise_level)**2
+    scale = jnp.where(
+        active,
+        jnp.exp(-msd / (2 * width_squared))
+        / (normalizer * width_squared),
+        0,
+    )
+    grad = -weight * jnp.sum(
+        scale[:, None, None] * smoothed, axis=0
+    )
+    return (
+        grad[:, None, :]
+        * mask[..., None]
+        * (noise_level > bias_tmin)
+    )

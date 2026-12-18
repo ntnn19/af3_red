@@ -1,0 +1,345 @@
+# Copyright 2024 DeepMind Technologies Limited
+#
+# AlphaFold 3 source code is licensed under CC BY-NC-SA 4.0. To view a copy of
+# this license, visit https://creativecommons.org/licenses/by-nc-sa/4.0/
+#
+# To request access to the AlphaFold 3 model parameters, follow the process set
+# out at https://github.com/google-deepmind/alphafold3. You may only use these
+# if received directly from Google. Use is subject to terms of use available at
+# https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
+
+"""Load explicitly mapped, fixed external CA references (not templates).
+
+Manifest version 1 requires ``references`` containing ``name``, ``mmcifPath``,
+and ``chains``. Each chain mapping requires ``queryChain``, ``referenceChain``,
+``queryIndices`` and ``referenceIndices``; its only optional field is the bool
+``allowSequenceMismatch`` (default False). All other fields are rejected.
+
+Query indices are zero-based positions in fold_input.chains[*].sequence, not
+token indices: their target layout residue IDs are queryIndices + 1. Reference
+indices enumerate the specified chain in the native Structure's
+iter_residues(include_unresolved=True) order. The native parser builds this
+residue table from _pdbx_poly_seq_scheme, including unresolved polymer residues;
+indices are NOT positions in a resolved-atom list, author residue numbers, or
+necessarily res_id - 1. Enumerated residues are joined to atoms by the native
+(chain_id, res_id). Chain IDs are internal/label_asym_id, NEVER author IDs.
+
+Mappings must be one-to-one within each reference, including across chain
+mapping entries. No alignments or homomer permutations are inferred. By default,
+mapped residues must match the query's one-letter sequence, using the standard
+20 amino acids plus SEC/U, PYL/O, UNK/X and MSE/M. Other modifications require
+allowSequenceMismatch=True, as do intentional substitutions. This check applies
+even to unresolved residues. Missing reference or target CA atoms are excluded,
+not assigned valid zero coordinates. B factors and occupancies are not used.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import json
+import numbers
+from pathlib import Path
+
+import numpy as np
+
+
+_AMINO_ACIDS = dict(zip(
+    (
+        'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
+        'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL',
+        'SEC', 'PYL', 'UNK', 'MSE',
+    ),
+    'ARNDCQEGHILKMFPSTWYVUOXM',
+    strict=True,
+))
+_PROTEIN_CHAIN = 'polypeptide(L)'
+
+
+@dataclasses.dataclass(frozen=True)
+class ExternalReferences:
+  """Fixed CA coordinates; arrays returned by the loader are also read-only."""
+
+  positions: np.ndarray  # float32 [reference, token, atom, xyz]
+  residue_mask: np.ndarray  # bool [reference, token]
+  names: tuple[str, ...]
+
+
+def _object(value, required: set[str], optional: set[str], where: str) -> None:
+  if not isinstance(value, dict):
+    raise ValueError(f'{where} must be an object.')
+  missing = required - value.keys()
+  unknown = value.keys() - required - optional
+  if missing or unknown:
+    raise ValueError(
+        f'{where}: missing fields {sorted(missing)};'
+        f' unknown fields {sorted(unknown)}.'
+    )
+
+
+def _nonempty_list(value, where: str) -> None:
+  if not isinstance(value, list) or not value:
+    raise ValueError(f'{where} must be a nonempty list.')
+
+
+def _string(value, where: str) -> None:
+  if not isinstance(value, str) or not value.strip():
+    raise ValueError(f'{where} must be a nonempty string.')
+
+
+def _unique_json_object(pairs):
+  result = {}
+  for key, value in pairs:
+    if key in result:
+      raise ValueError(f'Duplicate JSON field {key!r}.')
+    result[key] = value
+  return result
+
+
+def _reject_json_constant(value):
+  raise ValueError(f'Nonfinite JSON constant {value!r} is not allowed.')
+
+
+def _validate_manifest(manifest) -> None:
+  _object(manifest, {'version', 'references'}, set(), 'manifest')
+  if type(manifest['version']) is not int or manifest['version'] != 1:
+    raise ValueError('manifest.version must be the integer 1.')
+  _nonempty_list(manifest['references'], 'manifest.references')
+  names = set()
+  for ri, reference in enumerate(manifest['references']):
+    where = f'references[{ri}]'
+    _object(reference, {'name', 'mmcifPath', 'chains'}, set(), where)
+    _string(reference['name'], f'{where}.name')
+    if reference['name'] in names:
+      raise ValueError(f'Duplicate reference name {reference["name"]!r}.')
+    names.add(reference['name'])
+    _string(reference['mmcifPath'], f'{where}.mmcifPath')
+    _nonempty_list(reference['chains'], f'{where}.chains')
+    assigned_query = set()
+    assigned_reference = set()
+    for ci, mapping in enumerate(reference['chains']):
+      chain_where = f'{where}.chains[{ci}]'
+      _object(
+          mapping,
+          {'queryChain', 'referenceChain', 'queryIndices', 'referenceIndices'},
+          {'allowSequenceMismatch'},
+          chain_where,
+      )
+      for field in ('queryChain', 'referenceChain'):
+        _string(mapping[field], f'{chain_where}.{field}')
+      if type(mapping.get('allowSequenceMismatch', False)) is not bool:
+        raise ValueError(f'{chain_where}.allowSequenceMismatch must be a bool.')
+      for field in ('queryIndices', 'referenceIndices'):
+        _nonempty_list(mapping[field], f'{chain_where}.{field}')
+        if any(type(i) is not int or i < 0 for i in mapping[field]):
+          raise ValueError(
+              f'{chain_where}.{field} must contain nonnegative integers'
+              ' (not bools).'
+          )
+      if len(mapping['queryIndices']) != len(mapping['referenceIndices']):
+        raise ValueError(f'{chain_where}: mapping array lengths must match.')
+      for qi, rj in zip(
+          mapping['queryIndices'], mapping['referenceIndices'], strict=True
+      ):
+        query_key = (mapping['queryChain'], qi)
+        reference_key = (mapping['referenceChain'], rj)
+        if query_key in assigned_query:
+          raise ValueError(f'{where}: duplicate query assignment {query_key}.')
+        if reference_key in assigned_reference:
+          raise ValueError(
+              f'{where}: ambiguous repeated reference assignment {reference_key}.'
+          )
+        assigned_query.add(query_key)
+        assigned_reference.add(reference_key)
+
+
+def _target_ca_slots(example: dict):
+  """Return active target CA slots, protein chain IDs and dense output shape."""
+  try:
+    layout = example['token_atoms_layout'].item()
+    chain_ids = np.asarray(layout.chain_id)
+    res_ids = np.asarray(layout.res_id)
+    atom_names = np.asarray(layout.atom_name)
+    atom_mask = np.asarray(example['pred_dense_atom_mask'], dtype=bool)
+    is_protein = np.asarray(example['is_protein'], dtype=bool)
+  except (KeyError, AttributeError, TypeError, ValueError) as exc:
+    raise ValueError('Invalid target atom layout or masks.') from exc
+  if (
+      atom_mask.ndim != 2
+      or chain_ids.shape != atom_mask.shape
+      or res_ids.shape != atom_mask.shape
+      or atom_names.shape != atom_mask.shape
+      or is_protein.shape != atom_mask.shape[:1]
+  ):
+    raise ValueError('Target layout must be [T,A], with is_protein [T].')
+  protein_atoms = atom_mask & is_protein[:, None]
+  protein_chains = set(chain_ids[protein_atoms].tolist())
+  ca_slots = {}
+  ca_tokens = set()
+  for token, atom in np.argwhere(protein_atoms & (atom_names == 'CA')):
+    chain = chain_ids[token, atom]
+    res_id = res_ids[token, atom]
+    if (
+        not isinstance(res_id, numbers.Integral)
+        or isinstance(res_id, (bool, np.bool_))
+        or res_id < 1
+    ):
+      raise ValueError('Target CA residue IDs must be positive integers.')
+    key = (chain, int(res_id))
+    if key in ca_slots or int(token) in ca_tokens:
+      raise ValueError(f'Ambiguous target CA slots for {key}.')
+    ca_slots[key] = (int(token), int(atom))
+    ca_tokens.add(int(token))
+  return ca_slots, protein_chains, atom_mask.shape
+
+
+def _parse_structure(path: Path):
+  """Import native AF3 only when a validated manifest actually needs parsing."""
+  structure = importlib.import_module('alphafold3.structure')
+  return structure.from_mmcif(
+      path.read_text(encoding='utf-8'),
+      fix_mse_residues=True,
+      include_water=False,
+      include_other=False,
+      include_bonds=False,
+      model_id=structure.ModelID.FIRST,
+  )
+
+
+def _reference_tables(parsed, requested_chains: set[str], where: str):
+  residues = {chain: [] for chain in requested_chains}
+  residue_keys = set()
+  for residue in parsed.iter_residues(include_unresolved=True):
+    chain = residue['chain_id']
+    if chain not in requested_chains:
+      continue
+    if residue['chain_type'] != _PROTEIN_CHAIN:
+      raise ValueError(f'{where}: reference chain {chain!r} is not protein.')
+    key = (chain, residue['res_id'])
+    if key in residue_keys:
+      raise ValueError(f'{where}: ambiguous reference residue ID {key}.')
+    residue_keys.add(key)
+    residues[chain].append(residue)
+  for chain, chain_residues in residues.items():
+    if not chain_residues:
+      raise ValueError(
+          f'{where}: reference protein chain {chain!r} not found;'
+          ' use internal/label_asym_id, not author chain IDs.'
+      )
+  ca_atoms = {}
+  for atom in parsed.iter_atoms():
+    key = (atom['chain_id'], atom['res_id'])
+    if key not in residue_keys or atom['atom_name'] != 'CA':
+      continue
+    if key in ca_atoms:
+      raise ValueError(f'{where}: ambiguous multiple reference CA atoms at {key}.')
+    ca_atoms[key] = (atom['atom_x'], atom['atom_y'], atom['atom_z'])
+  return residues, ca_atoms
+
+
+def load_external_references(
+    manifest_path: str | Path, example: dict, fold_input
+) -> ExternalReferences:
+  """Load references in manifest order, without creating or changing templates.
+
+  Relative mmcifPath values resolve against the manifest's directory. Only the
+  first mmCIF model is used (native ModelID.FIRST, not necessarily model ID 1).
+  Each reference must retain >=3 observed, non-collinear mapped CA positions
+  (centered coordinate rank >=2) in active protein target CA slots. The caller
+  must revalidate geometry after any subsequent fit-chain masking.
+
+  Raises:
+    ValueError: Invalid schema, mapping, sequence, target or reference geometry.
+    OSError: A manifest or mmCIF file could not be read.
+    ImportError: The native AF3 parser is unavailable.
+  """
+  manifest_path = Path(manifest_path)
+  manifest = json.loads(
+      manifest_path.read_text(encoding='utf-8'),
+      object_pairs_hook=_unique_json_object,
+      parse_constant=_reject_json_constant,
+  )
+  _validate_manifest(manifest)
+  ca_slots, protein_chains, dense_shape = _target_ca_slots(example)
+  query_chains = {}
+  for chain in fold_input.chains:
+    if chain.id in query_chains:
+      raise ValueError(f'Ambiguous duplicate query chain ID {chain.id!r}.')
+    query_chains[chain.id] = chain
+
+  positions = np.zeros(
+      (len(manifest['references']), *dense_shape, 3), dtype=np.float32
+  )
+  residue_mask = np.zeros(positions.shape[:2], dtype=np.bool_)
+  for ri, reference in enumerate(manifest['references']):
+    where = f'reference {reference["name"]!r}'
+    # Check full-query bounds before loading the native parser.
+    for mapping in reference['chains']:
+      query_id = mapping['queryChain']
+      chain = query_chains.get(query_id)
+      sequence = getattr(chain, 'sequence', None)
+      if not isinstance(sequence, str) or query_id not in protein_chains:
+        raise ValueError(f'{where}: query protein chain {query_id!r} not found.')
+      if any(i >= len(sequence) for i in mapping['queryIndices']):
+        raise ValueError(f'{where}: queryIndices out of bounds for {query_id!r}.')
+    path = Path(reference['mmcifPath'])
+    if not path.is_absolute():
+      path = manifest_path.parent / path
+    parsed = _parse_structure(path)
+    residues, ca_atoms = _reference_tables(
+        parsed, {m['referenceChain'] for m in reference['chains']}, where
+    )
+    observed = []
+    for mapping in reference['chains']:
+      query_id = mapping['queryChain']
+      reference_id = mapping['referenceChain']
+      sequence = query_chains[query_id].sequence
+      chain_residues = residues[reference_id]
+      for qi, rj in zip(
+          mapping['queryIndices'], mapping['referenceIndices'], strict=True
+      ):
+        if rj >= len(chain_residues):
+          raise ValueError(
+              f'{where}: referenceIndices out of bounds for {reference_id!r}.'
+          )
+        residue = chain_residues[rj]
+        letter = _AMINO_ACIDS.get(residue['res_name'])
+        if (
+            not mapping.get('allowSequenceMismatch', False)
+            and (letter is None or sequence[qi] != letter)
+        ):
+          raise ValueError(
+              f'{where}: sequence mismatch at query {query_id}[{qi}]'
+              f' ({sequence[qi]}) / reference {reference_id}[{rj}]'
+              f' ({residue["res_name"]}); intentional substitutions or'
+              ' nonstandard residues require allowSequenceMismatch=true.'
+          )
+        xyz = ca_atoms.get((reference_id, residue['res_id']))
+        if xyz is None:
+          continue  # Unresolved or resolved residue lacking CA.
+        with np.errstate(over='ignore', invalid='ignore'):
+          xyz = np.asarray(xyz, dtype=np.float32)
+        if xyz.shape != (3,) or not np.isfinite(xyz).all():
+          raise ValueError(
+              f'{where}: nonfinite or invalid observed CA at'
+              f' {reference_id}[{rj}].'
+          )
+        slot = ca_slots.get((query_id, qi + 1))
+        if slot is None:
+          continue  # No active CA in this target layout (e.g. missing/cropped).
+        token, atom = slot
+        positions[ri, token, atom] = xyz
+        residue_mask[ri, token] = True
+        observed.append(xyz)
+    if len(observed) < 3:
+      raise ValueError(f'{where}: need at least 3 observed mapped CA positions.')
+    xyz = np.asarray(observed, dtype=np.float64)
+    if np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2:
+      raise ValueError(f'{where}: mapped CA positions are collinear (rank < 2).')
+  positions.setflags(write=False)
+  residue_mask.setflags(write=False)
+  return ExternalReferences(
+      positions=positions,
+      residue_mask=residue_mask,
+      names=tuple(r['name'] for r in manifest['references']),
+  )

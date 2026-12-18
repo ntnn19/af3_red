@@ -258,6 +258,8 @@ class Model(hk.Module):
       bias_positions: jnp.ndarray,
       bias_mask: jnp.ndarray,
       fit_mask: jnp.ndarray,
+      bias_residue_mask: jnp.ndarray | None = None,
+      history_anchor_mask: jnp.ndarray | None = None,
   ) -> dict[str, jnp.ndarray]:
     denoising_step = functools.partial(
         self.diffusion_module,
@@ -287,6 +289,8 @@ class Model(hk.Module):
         bias_tmin=self.config.bias_tmin,
         bias_restrict=self.config.bias_restrict,
         cut_rmsd=self.config.cut_rmsd,
+        bias_residue_mask=bias_residue_mask,
+        history_anchor_mask=history_anchor_mask,
     )
     return sample
 
@@ -295,7 +299,12 @@ class Model(hk.Module):
   #    self, batch: features.BatchDict, key: jax.Array | None = None
   #) -> ModelResult:
   def __call__(
-      self, batch: features.BatchDict, key: jax.Array | None = None, bias_positions: jnp.ndarray | None = None, bias_mask: jnp.ndarray | None = None, fit_mask: jnp.ndarray | None = None
+      self, batch: features.BatchDict, key: jax.Array | None = None,
+      bias_positions: jnp.ndarray | None = None,
+      bias_mask: jnp.ndarray | None = None,
+      fit_mask: jnp.ndarray | None = None,
+      bias_residue_mask: jnp.ndarray | None = None,
+      history_anchor_mask: jnp.ndarray | None = None,
   ) -> ModelResult:
     if key is None:
       key = hk.next_rng_key()
@@ -356,6 +365,8 @@ class Model(hk.Module):
         bias_positions=bias_positions,
         bias_mask=bias_mask,
         fit_mask=fit_mask,
+        bias_residue_mask=bias_residue_mask,
+        history_anchor_mask=history_anchor_mask,
     )
 
     # Compute dist_error_fn over all samples for distance error logging.

@@ -316,6 +316,8 @@ def sample(
     bias_tmin : float,
     bias_restrict : bool,
     cut_rmsd: float,
+    bias_residue_mask: jnp.ndarray | None = None,
+    history_anchor_mask: jnp.ndarray | None = None,
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -375,7 +377,8 @@ def sample(
         n_smooth,
         bias_sigma,
         bias_weight,
-        bias_tmin
+        bias_tmin,
+        reference_residue_mask=bias_residue_mask,
     )
 
     d_t = noise_level - t_hat
@@ -386,10 +389,18 @@ def sample(
         positions_out,
         bias_positions,
         ca_mask,
-        bias_mask
+        bias_mask,
+        reference_residue_mask=bias_residue_mask,
     )
     if bias_restrict:
-        next_bias_mask = jnp.any(rmsd[:config.num_samples] < cut_rmsd)
+        if history_anchor_mask is None:
+            next_bias_mask = jnp.any(rmsd[:config.num_samples] < cut_rmsd)
+        else:
+            # External references never redefine the first generated seed.
+            # This selects future history entries, not fixed external activity.
+            next_bias_mask = jnp.any(
+                history_anchor_mask & (rmsd < cut_rmsd)
+            )
     else:
         next_bias_mask = True
 

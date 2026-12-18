@@ -56,6 +56,8 @@ import numpy as np
 
 # AF3_ReD
 from alphafold3.model import bias
+from alphafold3.model import external_references
+from alphafold3.model import repulsion_bank
 
 _HOME_DIR = pathlib.Path(os.environ.get('HOME'))
 _DEFAULT_MODEL_DIR = _HOME_DIR / 'models'
@@ -294,6 +296,19 @@ _MAX_MSA = flags.DEFINE_integer(
 )
 
 # Repulsive bias (AF3_ReD).
+_REPULSION_REFERENCES = flags.DEFINE_string(
+    'repulsion_references',
+    None,
+    'Path to a version-1 external-reference JSON manifest. These structures'
+    ' provide fixed repulsion from the first seed; they do not become templates.'
+    ' Relative mmcifPath values resolve against the manifest directory.',
+)
+_BIAS_HISTORY = flags.DEFINE_bool(
+    'bias_history',
+    True,
+    'Also repel from eligible predictions of earlier seeds (original AF3-ReD'
+    ' behavior). Set false for external-reference-only repulsion.',
+)
 _FIT_ALL = flags.DEFINE_bool(
     'fit_all',
     True,
@@ -416,8 +431,15 @@ class ModelRunner:
     #def forward_fn(batch):
     #  return model.Model(self._model_config)(batch)
     @hk.transform
-    def forward_fn(batch, bias_positions, bias_mask, fit_mask):
-      return model.Model(self._model_config)(batch, bias_positions=bias_positions, bias_mask=bias_mask, fit_mask=fit_mask)
+    def forward_fn(
+        batch, bias_positions, bias_mask, fit_mask,
+        bias_residue_mask=None, history_anchor_mask=None,
+    ):
+      return model.Model(self._model_config)(
+          batch, bias_positions=bias_positions, bias_mask=bias_mask,
+          fit_mask=fit_mask, bias_residue_mask=bias_residue_mask,
+          history_anchor_mask=history_anchor_mask,
+      )
 
     return functools.partial(
         jax.jit(forward_fn.apply, device=self._device), self.model_params
@@ -428,7 +450,10 @@ class ModelRunner:
   #    self, featurised_example: features.BatchDict, rng_key: jnp.ndarray
   #) -> model.ModelResult:
   def run_inference(
-      self, featurised_example: features.BatchDict, rng_key: jnp.ndarray, bias_positions: jnp.ndarray, bias_mask: jnp.ndarray, fit_mask: jnp.ndarray
+      self, featurised_example: features.BatchDict, rng_key: jnp.ndarray,
+      bias_positions: jnp.ndarray, bias_mask: jnp.ndarray,
+      fit_mask: jnp.ndarray, bias_residue_mask: jnp.ndarray | None = None,
+      history_anchor_mask: jnp.ndarray | None = None,
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
     featurised_example = jax.device_put(
@@ -440,7 +465,10 @@ class ModelRunner:
 
     # AF3_ReD
     #result = self._model(rng_key, featurised_example)
-    result = self._model(rng_key, featurised_example, bias_positions, bias_mask, fit_mask)
+    result = self._model(
+        rng_key, featurised_example, bias_positions, bias_mask, fit_mask,
+        bias_residue_mask, history_anchor_mask,
+    )
     result = jax.tree.map(np.asarray, result)
     result = jax.tree.map(
         lambda x: x.astype(jnp.float32) if x.dtype == jnp.bfloat16 else x,
@@ -534,26 +562,77 @@ def predict_structure(
   fit_all = _FIT_ALL.value
   fit_chain = _FIT_CHAIN.value
   ca_plddt_min = _PLDDT_MIN.value
+  use_external_bank = (
+      _REPULSION_REFERENCES.value is not None or not _BIAS_HISTORY.value
+  )
+  reference_bank = None
 
-  for seed, example in zip(fold_input.rng_seeds, featurised_examples):
+  for seed_index, (seed, example) in enumerate(
+      zip(fold_input.rng_seeds, featurised_examples, strict=True)
+  ):
     print(f'Running model inference with seed {seed}...')
     inference_start_time = time.time()
     rng_key = jax.random.PRNGKey(seed)
 
-    # AF3_ReD
-    if not bias_positions_list:
-      plddt_mask = bias.init_plddt_mask(example) 
-    bias_positions = bias.create_bias_positions(example, bias_positions_list, max_structures)
-    fit_mask = bias.create_fit_mask(example, fit_all, fit_chain, plddt_mask)
-
-    #result = model_runner.run_inference(example, rng_key)
-    result = model_runner.run_inference(example, rng_key, bias_positions, bias_mask, fit_mask)
-
-    # AF3_ReD
-    if not bias_positions_list:
-      plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
-    bias_positions_list, bias_mask = bias.update_bias_positions_and_mask(bias_positions_list, bias_mask, result, num_samples, mask_position)
-    mask_position += 1
+    if use_external_bank:
+      # External coverage is independent of prediction confidence. Confidence
+      # masks only apply to generated history, never experimental B-factors.
+      fit_mask = bias.create_fit_mask(
+          example, fit_all, fit_chain, bias.init_plddt_mask(example)
+      )
+      if reference_bank is None:
+        fixed = None
+        if _REPULSION_REFERENCES.value is not None:
+          fixed = external_references.load_external_references(
+              _REPULSION_REFERENCES.value, example, fold_input
+          )
+        reference_bank = repulsion_bank.RepulsionBank.create(
+            example, num_seeds=num_seeds, num_samples=num_samples,
+            fit_mask=fit_mask, external=fixed,
+            history_enabled=_BIAS_HISTORY.value,
+        )
+        if fixed is not None:
+          for name, coverage in zip(
+              fixed.names, fixed.residue_mask, strict=True
+          ):
+            print(
+                f'External repulsion reference {name!r}:'
+                f' {np.count_nonzero(coverage & np.any(fit_mask, axis=1))}'
+                ' mapped fitting CA residues.'
+            )
+      reference_bank.validate_layout(example)
+      result = model_runner.run_inference(
+          example, rng_key, jnp.asarray(reference_bank.positions),
+          jnp.asarray(reference_bank.active), fit_mask,
+          bias_residue_mask=jnp.asarray(reference_bank.residue_mask),
+          history_anchor_mask=jnp.asarray(reference_bank.history_anchor_mask),
+      )
+      if seed_index == 0:
+        plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
+      reference_bank.add_seed(result, plddt_mask)
+    else:
+      # Preserve the original history-only path when no new options are used.
+      if not bias_positions_list:
+        plddt_mask = bias.init_plddt_mask(example)
+      bias_positions = bias.create_bias_positions(
+          example, bias_positions_list, max_structures
+      )
+      fit_mask = bias.create_fit_mask(
+          example, fit_all, fit_chain, plddt_mask
+      )
+      result = model_runner.run_inference(
+          example, rng_key, bias_positions, bias_mask, fit_mask
+      )
+      if not bias_positions_list:
+        plddt_mask = bias.create_plddt_mask(
+            example, result, ca_plddt_min
+        )
+      # There is no subsequent seed that could use the final predictions.
+      if seed_index < num_seeds - 1:
+        bias_positions_list, bias_mask = bias.update_bias_positions_and_mask(
+            bias_positions_list, bias_mask, result, num_samples, mask_position
+        )
+        mask_position += 1
 
     print(
         f'Running model inference with seed {seed} took'
