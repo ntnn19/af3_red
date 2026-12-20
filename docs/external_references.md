@@ -1,5 +1,13 @@
 # External-reference repulsion
 
+This guide describes the default `--repulsion_metric=ca_rmsd` behavior.
+For ligand metrics, whole holo structures, the optional `referenceLigandChain`
+field and per-reference skipping, see [the v3 metric guide](ligand_metrics.md).
+
+For a single-input workflow that reuses ordinary template coordinates and
+mappings, see [template-derived repulsion](template_repulsion.md). It retains
+template conditioning and needs no separate manifest.
+
 ## What this extension does
 
 Load a fixed set of explicitly mapped protein structures as repulsion references
@@ -12,6 +20,7 @@ New flags:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--repulsion_references` | unset | Path to the manifest described below |
+| `--repulsion_from_templates` | `false` | Also reuse raw protein templates while preserving conditioning |
 | `--bias_history` | `true` | Also repel from eligible predictions of earlier seeds |
 
 The existing `--bias_weight`, `--bias_sigma`, `--bias_tmin`, and `--n_smooth`
@@ -21,8 +30,9 @@ references strengthens their effective influence; deduplicate the bank and
 reassess the bias weight when changing its size.
 
 With no new options, the original history-only path is retained. Setting
-`--bias_history=false` without a manifest disables reference repulsion, which
-is useful as a control. No network layers or learned parameter shapes change.
+`--bias_history=false` without a manifest or template-derived references
+disables reference repulsion, which is useful as a control. No network layers
+or learned parameter shapes change.
 
 ## Quick start
 

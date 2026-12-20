@@ -8,7 +8,7 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
-"""Load explicitly mapped, fixed external CA references (not templates).
+"""Load fixed CA references from manifests or explicitly opted-in templates.
 
 Manifest version 1 requires ``references`` containing ``name``, ``mmcifPath``,
 and ``chains``. Each chain mapping requires ``queryChain``, ``referenceChain``,
@@ -195,15 +195,114 @@ def _target_ca_slots(example: dict):
 
 def _parse_structure(path: Path):
   """Import native AF3 only when a validated manifest actually needs parsing."""
+  return _parse_mmcif(path.read_text(encoding='utf-8'))
+
+
+def _parse_mmcif(mmcif: str):
+  """Use the same native parsing policy for both fixed-reference sources."""
   structure = importlib.import_module('alphafold3.structure')
   return structure.from_mmcif(
-      path.read_text(encoding='utf-8'),
+      mmcif,
       fix_mse_residues=True,
       include_water=False,
       include_other=False,
       include_bonds=False,
       model_id=structure.ModelID.FIRST,
   )
+
+
+def load_template_references(
+    example: dict, fold_input, *, allow_sequence_mismatch: bool = False
+) -> ExternalReferences:
+  """Reuse each protein template as an independent fixed reference.
+
+  Does not modify fold_input, templates, mappings, MSA or ligand inputs.
+  Each embedded structure must contain exactly one protein chain; entries in
+  different protein chains are never implicitly grouped into a complex.
+  Consumes every raw template present at inference, not the capped feature set.
+  """
+  if type(allow_sequence_mismatch) is not bool:
+    raise ValueError('allow_sequence_mismatch must be a bool.')
+  references = []
+  mmcifs = {}
+  for chain in fold_input.protein_chains:
+    for index, template in enumerate(chain.templates or ()):
+      name = f'template:{chain.id}:{index + 1}'
+      _string(template.mmcif, f'{name}.mmcif')
+      try:
+        pairs = list(template.query_to_template_map.items())
+      except AttributeError as exc:
+        raise ValueError(f'{name}: template mapping must be a mapping.') from exc
+      reference = {
+          'name': name,
+          # Internal validation placeholder only: no path is written or read.
+          'mmcifPath': '<embedded template>',
+          'chains': [{
+              'queryChain': chain.id,
+              'referenceChain': '<inferred single protein chain>',
+              'queryIndices': [qi for qi, _ in pairs],
+              'referenceIndices': [rj for _, rj in pairs],
+              'allowSequenceMismatch': allow_sequence_mismatch,
+          }],
+      }
+      references.append(reference)
+      mmcifs[name] = template.mmcif
+  if not references:
+    raise ValueError(
+        '--repulsion_from_templates requires at least one protein template'
+        ' in the input passed to inference.'
+    )
+  # Reuse strict nonempty/integer/one-to-one validation before native parsing.
+  _validate_manifest({'version': 1, 'references': references})
+
+  def parse_template(reference):
+    where = reference['name']
+    parsed = _parse_mmcif(mmcifs[where])
+    chains = {
+        residue['chain_id']
+        for residue in parsed.iter_residues(include_unresolved=True)
+        if residue['chain_type'] == _PROTEIN_CHAIN
+    }
+    if len(chains) != 1:
+      raise ValueError(
+          f'{where}: template must contain exactly one protein chain;'
+          f' found {len(chains)}. Use a manifest for explicitly grouped complexes.'
+      )
+    reference['chains'][0]['referenceChain'] = next(iter(chains))
+    return parsed
+
+  try:
+    return _load_mapped_references(references, example, fold_input, parse_template)
+  except ValueError as exc:
+    if 'sequence mismatch' in str(exc) and not allow_sequence_mismatch:
+      raise ValueError(
+          f'{exc} For intentional template substitutions/nonstandard residues,'
+          ' set --repulsion_allow_template_sequence_mismatch=true.'
+      ) from exc
+    raise
+
+
+def combine_references(*groups: ExternalReferences | None):
+  """Concatenate fixed sources in argument order, without merging or deduping."""
+  groups = tuple(group for group in groups if group is not None)
+  if not groups:
+    return None
+  names = tuple(name for group in groups for name in group.names)
+  if len(set(names)) != len(names):
+    raise ValueError(
+        'Fixed reference names overlap between sources; rename manifest entries.'
+    )
+  if len(groups) == 1:
+    return groups[0]
+  if any(group.positions.shape[1:] != groups[0].positions.shape[1:]
+         or group.residue_mask.shape[1:] != groups[0].residue_mask.shape[1:]
+         for group in groups):
+    raise ValueError('Fixed reference sources have incompatible target layouts.')
+  positions = np.concatenate([group.positions for group in groups], axis=0)
+  residue_mask = np.concatenate([group.residue_mask for group in groups], axis=0)
+  positions.setflags(write=False)
+  residue_mask.setflags(write=False)
+  return ExternalReferences(positions, residue_mask, names)
 
 
 def _reference_tables(parsed, requested_chains: set[str], where: str):
@@ -260,6 +359,20 @@ def load_external_references(
       parse_constant=_reject_json_constant,
   )
   _validate_manifest(manifest)
+
+  def parse_reference(reference):
+    path = Path(reference['mmcifPath'])
+    if not path.is_absolute():
+      path = manifest_path.parent / path
+    return _parse_structure(path)
+
+  return _load_mapped_references(
+      manifest['references'], example, fold_input, parse_reference
+  )
+
+
+def _load_mapped_references(references, example, fold_input, parse_reference):
+  """Shared mapping, sequence, target-availability and geometry validation."""
   ca_slots, protein_chains, dense_shape = _target_ca_slots(example)
   query_chains = {}
   for chain in fold_input.chains:
@@ -268,10 +381,10 @@ def load_external_references(
     query_chains[chain.id] = chain
 
   positions = np.zeros(
-      (len(manifest['references']), *dense_shape, 3), dtype=np.float32
+      (len(references), *dense_shape, 3), dtype=np.float32
   )
   residue_mask = np.zeros(positions.shape[:2], dtype=np.bool_)
-  for ri, reference in enumerate(manifest['references']):
+  for ri, reference in enumerate(references):
     where = f'reference {reference["name"]!r}'
     # Check full-query bounds before loading the native parser.
     for mapping in reference['chains']:
@@ -282,10 +395,7 @@ def load_external_references(
         raise ValueError(f'{where}: query protein chain {query_id!r} not found.')
       if any(i >= len(sequence) for i in mapping['queryIndices']):
         raise ValueError(f'{where}: queryIndices out of bounds for {query_id!r}.')
-    path = Path(reference['mmcifPath'])
-    if not path.is_absolute():
-      path = manifest_path.parent / path
-    parsed = _parse_structure(path)
+    parsed = parse_reference(reference)
     residues, ca_atoms = _reference_tables(
         parsed, {m['referenceChain'] for m in reference['chains']}, where
     )
@@ -341,5 +451,5 @@ def load_external_references(
   return ExternalReferences(
       positions=positions,
       residue_mask=residue_mask,
-      names=tuple(r['name'] for r in manifest['references']),
+      names=tuple(r['name'] for r in references),
   )

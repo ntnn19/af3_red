@@ -24,6 +24,7 @@ import csv
 import dataclasses
 import datetime
 import functools
+import json
 import multiprocessing
 import os
 import pathlib
@@ -57,6 +58,7 @@ import numpy as np
 # AF3_ReD
 from alphafold3.model import bias
 from alphafold3.model import external_references
+from alphafold3.model import ligand_references
 from alphafold3.model import repulsion_bank
 
 _HOME_DIR = pathlib.Path(os.environ.get('HOME'))
@@ -303,11 +305,24 @@ _REPULSION_REFERENCES = flags.DEFINE_string(
     ' provide fixed repulsion from the first seed; they do not become templates.'
     ' Relative mmcifPath values resolve against the manifest directory.',
 )
+_REPULSION_FROM_TEMPLATES = flags.DEFINE_bool(
+    'repulsion_from_templates',
+    False,
+    'Also use every protein template present at inference as an independent'
+    ' fixed repulsion reference from the first seed. Ordinary template'
+    ' conditioning is preserved. May be combined with --repulsion_references.',
+)
+_REPULSION_ALLOW_TEMPLATE_SEQUENCE_MISMATCH = flags.DEFINE_bool(
+    'repulsion_allow_template_sequence_mismatch',
+    False,
+    'Allow intentional substitutions/nonstandard residues in template-derived'
+    ' repulsion mappings. Requires --repulsion_from_templates=true.',
+)
 _BIAS_HISTORY = flags.DEFINE_bool(
     'bias_history',
     True,
     'Also repel from eligible predictions of earlier seeds (original AF3-ReD'
-    ' behavior). Set false for external-reference-only repulsion.',
+    ' behavior). Set false for fixed-reference-only repulsion.',
 )
 _FIT_ALL = flags.DEFINE_bool(
     'fit_all',
@@ -315,33 +330,61 @@ _FIT_ALL = flags.DEFINE_bool(
     'Whether to use all chains for computing the biasing forces. When True,'
     'all chains are used for the superimposition and RMSD calculation, and biasing'
     'forces are applied to all chains. When False, specify the chain IDs with'
-    '--fit_chain.',
+    '--fit_chain. In ligand modes this selects participating protein atoms;'
+    ' the chosen ligand still receives its energy gradient.',
 )
 _FIT_CHAIN = flags.DEFINE_list(
     'fit_chain',
     None,
     'List of chain IDs used for computing the biasing forces when --fit_all is'
     'False. Only the specified chains are used for the superimposition and RMSD'
-    'calculation, and the biasing forces are applied only to those chains.',
+    'calculation, and the biasing forces are applied only to those chains.'
+    ' In ligand modes this selects protein participation, not a ligand force mask.',
 )
+_REPULSION_METRIC = flags.DEFINE_enum(
+    'repulsion_metric',
+    'ca_rmsd',
+    ['ca_rmsd', 'bisymrmsd', 'lddt_pli', 'biSymRMSD'],
+    'Repulsion metric; biSymRMSD is an alias for bisymrmsd.',
+)
+_REPULSION_LIGAND_CHAIN = flags.DEFINE_string(
+    'repulsion_ligand_chain',
+    None,
+    'Query ligand chain for ligand metrics; required when selection is ambiguous.'
+    ' Ligand-only options must retain their defaults with ca_rmsd.',
+)
+_REPULSION_MAX_SYMMETRIES = flags.DEFINE_integer(
+    'repulsion_max_symmetries',
+    4096,
+    'Positive ligand symmetry enumeration cap; overflow skips the reference.'
+    ' Must retain its default with ca_rmsd.',
+    lower_bound=1,
+)
+_REPULSION_LDDT_SOFTNESS = flags.DEFINE_float(
+    'repulsion_lddt_softness',
+    0.1,
+    'Positive finite LDDT-PLI guidance smoothing width in Angstroms.'
+    ' Must retain its default with ca_rmsd.',
+)
+
 _N_SMOOTH = flags.DEFINE_integer(
     'n_smooth',
     10,
     'Integer specifying the number of neighboring residues to average the biasing forces.'
     'The averaging includes n residues on each side plus the residue itself (a total of'
-    '2n + 1 residues).',
+    '2n + 1 residues). Used only by ca_rmsd; ligand energy gradients are not smoothed.',
     lower_bound=0,
 )
 _BIAS_SIGMA = flags.DEFINE_float(
     'bias_sigma',
     2.0,
-    'Width of the Gaussian potential.',
+    'Angstrom width of the ca_rmsd/bisymrmsd Gaussian potential; unused by lddt_pli.',
     lower_bound=0.1,
 )
 _BIAS_WEIGHT = flags.DEFINE_float(
     'bias_weight',
     100.0,
-    'Strength of the Gaussian potential.',
+    'Strength of the selected metric energy (Gaussian or smooth LDDT-PLI).',
     lower_bound=0.0,
 )
 _BIAS_TMIN = flags.DEFINE_float(
@@ -372,6 +415,40 @@ _PLDDT_MIN = flags.DEFINE_float(
 )
 
 
+def _validate_repulsion_options() -> str:
+  """Validate before featurisation/setup and return the canonical metric name.
+
+  Reject nondefault ligand-only options with C-alpha rather than silently
+  accepting options that cannot influence the selected metric.
+  """
+  metric = _REPULSION_METRIC.value
+  if metric == 'biSymRMSD':
+    metric = 'bisymrmsd'
+  if metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
+    raise ValueError(f'Unknown --repulsion_metric: {metric!r}.')
+  chain = _REPULSION_LIGAND_CHAIN.value
+  if chain is not None and (not isinstance(chain, str) or not chain.strip()):
+    raise ValueError('--repulsion_ligand_chain must be a nonempty chain ID.')
+  max_symmetries = _REPULSION_MAX_SYMMETRIES.value
+  if (
+      isinstance(max_symmetries, bool)
+      or not isinstance(max_symmetries, (int, np.integer))
+      or max_symmetries <= 0
+  ):
+    raise ValueError('--repulsion_max_symmetries must be a positive integer.')
+  softness = _REPULSION_LDDT_SOFTNESS.value
+  if not np.isfinite(softness) or softness <= 0:
+    raise ValueError('--repulsion_lddt_softness must be positive and finite.')
+  if metric == 'ca_rmsd' and (
+      chain is not None or max_symmetries != 4096 or softness != 0.1
+  ):
+    raise ValueError(
+        'Nondefault ligand-only repulsion options require'
+        ' --repulsion_metric=bisymrmsd or --repulsion_metric=lddt_pli.'
+    )
+  return metric
+
+
 def make_model_config(
     *,
     flash_attention_implementation: attention.Implementation = 'triton',
@@ -384,8 +461,16 @@ def make_model_config(
     cut_rmsd: float = 0.5,
     num_recycles: int = 10,
     return_embeddings: bool = False,
+    repulsion_metric: str = 'ca_rmsd',
+    repulsion_lddt_softness: float = 0.1,
 ) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
+  if repulsion_metric == 'biSymRMSD':
+    repulsion_metric = 'bisymrmsd'
+  if repulsion_metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
+    raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
+  if not np.isfinite(repulsion_lddt_softness) or repulsion_lddt_softness <= 0:
+    raise ValueError('repulsion_lddt_softness must be positive and finite.')
   config = model.Model.Config()
   config.global_config.flash_attention_implementation = (
       flash_attention_implementation
@@ -399,6 +484,8 @@ def make_model_config(
   config.cut_rmsd = cut_rmsd
   config.num_recycles = num_recycles
   config.return_embeddings = return_embeddings
+  config.repulsion_metric = repulsion_metric
+  config.repulsion_lddt_softness = repulsion_lddt_softness
   return config
 
 
@@ -434,11 +521,19 @@ class ModelRunner:
     def forward_fn(
         batch, bias_positions, bias_mask, fit_mask,
         bias_residue_mask=None, history_anchor_mask=None,
+        reference_atom_mask=None, ligand_metric_context=None,
     ):
+      ligand_kwargs = {}
+      if self._model_config.repulsion_metric != 'ca_rmsd':
+        ligand_kwargs = dict(
+            reference_atom_mask=reference_atom_mask,
+            ligand_metric_context=ligand_metric_context,
+        )
       return model.Model(self._model_config)(
           batch, bias_positions=bias_positions, bias_mask=bias_mask,
           fit_mask=fit_mask, bias_residue_mask=bias_residue_mask,
           history_anchor_mask=history_anchor_mask,
+          **ligand_kwargs,
       )
 
     return functools.partial(
@@ -454,6 +549,8 @@ class ModelRunner:
       bias_positions: jnp.ndarray, bias_mask: jnp.ndarray,
       fit_mask: jnp.ndarray, bias_residue_mask: jnp.ndarray | None = None,
       history_anchor_mask: jnp.ndarray | None = None,
+      reference_atom_mask: jnp.ndarray | None = None,
+      ligand_metric_context: dict[str, jnp.ndarray] | None = None,
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
     featurised_example = jax.device_put(
@@ -465,9 +562,16 @@ class ModelRunner:
 
     # AF3_ReD
     #result = self._model(rng_key, featurised_example)
+    ligand_kwargs = {}
+    if reference_atom_mask is not None or ligand_metric_context is not None:
+      ligand_kwargs = dict(
+          reference_atom_mask=reference_atom_mask,
+          ligand_metric_context=ligand_metric_context,
+      )
     result = self._model(
         rng_key, featurised_example, bias_positions, bias_mask, fit_mask,
         bias_residue_mask, history_anchor_mask,
+        **ligand_kwargs,
     )
     result = jax.tree.map(np.asarray, result)
     result = jax.tree.map(
@@ -512,12 +616,14 @@ class ResultsForSeed:
     full_fold_input: The fold input that must also include the results of
       running the data pipeline - MSA and templates.
     embeddings: The final trunk single and pair embeddings, if requested.
+    repulsion_diagnostics: Ligand reference load, score and admission records.
   """
 
   seed: int
   inference_results: Sequence[model.InferenceResult]
   full_fold_input: folding_input.Input
   embeddings: dict[str, np.ndarray] | None = None
+  repulsion_diagnostics: list[dict[str, object]] | None = None
 
 def predict_structure(
     fold_input: folding_input.Input,
@@ -528,6 +634,15 @@ def predict_structure(
 ) -> Sequence[ResultsForSeed]:
   """Runs the full inference pipeline to predict structures for each seed."""
 
+  if (
+      _REPULSION_ALLOW_TEMPLATE_SEQUENCE_MISMATCH.value
+      and not _REPULSION_FROM_TEMPLATES.value
+  ):
+    raise ValueError(
+        '--repulsion_allow_template_sequence_mismatch requires'
+        ' --repulsion_from_templates=true.'
+    )
+  metric = _validate_repulsion_options()
   print(f'Featurising data with {len(fold_input.rng_seeds)} seed(s)...')
   featurisation_start_time = time.time()
   ccd = chemical_components.cached_ccd(user_ccd=fold_input.user_ccd)
@@ -563,7 +678,9 @@ def predict_structure(
   fit_chain = _FIT_CHAIN.value
   ca_plddt_min = _PLDDT_MIN.value
   use_external_bank = (
-      _REPULSION_REFERENCES.value is not None or not _BIAS_HISTORY.value
+      _REPULSION_REFERENCES.value is not None
+      or _REPULSION_FROM_TEMPLATES.value
+      or not _BIAS_HISTORY.value
   )
   reference_bank = None
 
@@ -573,8 +690,50 @@ def predict_structure(
     print(f'Running model inference with seed {seed}...')
     inference_start_time = time.time()
     rng_key = jax.random.PRNGKey(seed)
+    repulsion_diagnostics = None
 
-    if use_external_bank:
+    if metric != 'ca_rmsd':
+      # Ligand metrics always use the atom-aware bank, including history-only
+      # runs and empty/all-skipped fixed banks. Fit selection remains separate
+      # from first-seed confidence and never masks the ligand energy gradient.
+      fit_mask = bias.create_fit_mask(
+          example, fit_all, fit_chain, bias.init_plddt_mask(example)
+      )
+      diagnostic_start = (
+          len(reference_bank.diagnostics) if reference_bank is not None else 0
+      )
+      if reference_bank is None:
+        reference_bank = ligand_references.LigandRepulsionBank.create(
+            example, fold_input=fold_input, ccd=ccd, metric=metric,
+            num_seeds=num_seeds, num_samples=num_samples, fit_mask=fit_mask,
+            manifest_path=_REPULSION_REFERENCES.value,
+            from_templates=_REPULSION_FROM_TEMPLATES.value,
+            allow_template_sequence_mismatch=(
+                _REPULSION_ALLOW_TEMPLATE_SEQUENCE_MISMATCH.value
+            ),
+            history_enabled=_BIAS_HISTORY.value,
+            ligand_chain=_REPULSION_LIGAND_CHAIN.value,
+            max_symmetries=_REPULSION_MAX_SYMMETRIES.value,
+            softness=_REPULSION_LDDT_SOFTNESS.value,
+        )
+      reference_bank.validate_layout(example)
+      result = model_runner.run_inference(
+          example, rng_key, jnp.asarray(reference_bank.positions),
+          jnp.asarray(reference_bank.active), fit_mask,
+          bias_residue_mask=jnp.asarray(reference_bank.residue_mask),
+          history_anchor_mask=jnp.asarray(reference_bank.history_anchor_mask),
+          reference_atom_mask=jnp.asarray(reference_bank.atom_mask),
+          ligand_metric_context=reference_bank.context,
+      )
+      # Score against the pre-admission bank: never compare a sample to itself.
+      scores = reference_bank.diagnose_seed(result, seed)
+      if seed_index == 0:
+        plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
+      reference_bank.add_seed(result, plddt_mask, seed=seed)
+      repulsion_diagnostics = [
+          *reference_bank.diagnostics[diagnostic_start:], *scores
+      ]
+    elif use_external_bank:
       # External coverage is independent of prediction confidence. Confidence
       # masks only apply to generated history, never experimental B-factors.
       fit_mask = bias.create_fit_mask(
@@ -586,6 +745,14 @@ def predict_structure(
           fixed = external_references.load_external_references(
               _REPULSION_REFERENCES.value, example, fold_input
           )
+        if _REPULSION_FROM_TEMPLATES.value:
+          template_fixed = external_references.load_template_references(
+              example, fold_input,
+              allow_sequence_mismatch=(
+                  _REPULSION_ALLOW_TEMPLATE_SEQUENCE_MISMATCH.value
+              ),
+          )
+          fixed = external_references.combine_references(fixed, template_fixed)
         reference_bank = repulsion_bank.RepulsionBank.create(
             example, num_seeds=num_seeds, num_samples=num_samples,
             fit_mask=fit_mask, external=fixed,
@@ -656,6 +823,7 @@ def predict_structure(
             inference_results=inference_results,
             full_fold_input=fold_input,
             embeddings=embeddings,
+            repulsion_diagnostics=repulsion_diagnostics,
         )
     )
   print(
@@ -695,6 +863,13 @@ def write_outputs(
   os.makedirs(output_dir, exist_ok=True)
   for results_for_seed in all_inference_results:
     seed = results_for_seed.seed
+    if results_for_seed.repulsion_diagnostics is not None:
+      path = os.path.join(
+          output_dir, f'{job_name}_seed-{seed}_repulsion_diagnostics.json'
+      )
+      with open(path, 'wt') as f:
+        json.dump(results_for_seed.repulsion_diagnostics, f, indent=2, allow_nan=False)
+        f.write('\n')
     for sample_idx, result in enumerate(results_for_seed.inference_results):
       sample_dir = os.path.join(output_dir, f'seed-{seed}_sample-{sample_idx}')
       os.makedirs(sample_dir, exist_ok=True)
@@ -877,6 +1052,17 @@ def process_fold_input(
 
 
 def main(_):
+  # Reject this invalid pair before GPU/model setup, pipeline work or outputs,
+  # including pipeline-only invocations. Keep the direct-inference guard too.
+  if (
+      _REPULSION_ALLOW_TEMPLATE_SEQUENCE_MISMATCH.value
+      and not _REPULSION_FROM_TEMPLATES.value
+  ):
+    raise ValueError(
+        '--repulsion_allow_template_sequence_mismatch requires'
+        ' --repulsion_from_templates=true.'
+    )
+  metric = _validate_repulsion_options()
   if _JAX_COMPILATION_CACHE_DIR.value is not None:
     jax.config.update(
         'jax_compilation_cache_dir', _JAX_COMPILATION_CACHE_DIR.value
@@ -1015,6 +1201,8 @@ def main(_):
             cut_rmsd=_CUT_RMSD.value,
             num_recycles=_NUM_RECYCLES.value,
             return_embeddings=_SAVE_EMBEDDINGS.value,
+            repulsion_metric=metric,
+            repulsion_lddt_softness=_REPULSION_LDDT_SOFTNESS.value,
         ),
         device=devices[_GPU_DEVICE.value],
         model_dir=pathlib.Path(MODEL_DIR.value),

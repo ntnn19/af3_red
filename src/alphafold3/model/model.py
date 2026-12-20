@@ -230,6 +230,8 @@ class Model(hk.Module):
     bias_tmin: float = 2.0
     bias_restrict: bool = True
     cut_rmsd: float = 0.5
+    repulsion_metric: str = 'ca_rmsd'
+    repulsion_lddt_softness: float = 0.1
 
   def __init__(self, config: Config, name: str = 'diffuser'):
     super().__init__(name=name)
@@ -260,6 +262,8 @@ class Model(hk.Module):
       fit_mask: jnp.ndarray,
       bias_residue_mask: jnp.ndarray | None = None,
       history_anchor_mask: jnp.ndarray | None = None,
+      reference_atom_mask: jnp.ndarray | None = None,
+      ligand_metric_context: dict[str, jnp.ndarray] | None = None,
   ) -> dict[str, jnp.ndarray]:
     denoising_step = functools.partial(
         self.diffusion_module,
@@ -275,6 +279,14 @@ class Model(hk.Module):
     #    key=hk.next_rng_key(),
     #    config=sample_config,
     #)
+    ligand_kwargs = {}
+    if self.config.repulsion_metric != 'ca_rmsd':
+      ligand_kwargs = dict(
+          repulsion_metric=self.config.repulsion_metric,
+          repulsion_lddt_softness=self.config.repulsion_lddt_softness,
+          reference_atom_mask=reference_atom_mask,
+          ligand_metric_context=ligand_metric_context,
+      )
     sample = diffusion_head.sample(
         denoising_step=denoising_step,
         batch=batch,
@@ -291,6 +303,7 @@ class Model(hk.Module):
         cut_rmsd=self.config.cut_rmsd,
         bias_residue_mask=bias_residue_mask,
         history_anchor_mask=history_anchor_mask,
+        **ligand_kwargs,
     )
     return sample
 
@@ -305,6 +318,8 @@ class Model(hk.Module):
       fit_mask: jnp.ndarray | None = None,
       bias_residue_mask: jnp.ndarray | None = None,
       history_anchor_mask: jnp.ndarray | None = None,
+      reference_atom_mask: jnp.ndarray | None = None,
+      ligand_metric_context: dict[str, jnp.ndarray] | None = None,
   ) -> ModelResult:
     if key is None:
       key = hk.next_rng_key()
@@ -358,6 +373,12 @@ class Model(hk.Module):
     #    embeddings,
     #    sample_config=self.config.heads.diffusion.eval,
     #)
+    ligand_kwargs = {}
+    if self.config.repulsion_metric != 'ca_rmsd':
+      ligand_kwargs = dict(
+          reference_atom_mask=reference_atom_mask,
+          ligand_metric_context=ligand_metric_context,
+      )
     samples = self._sample_diffusion(
         batch,
         embeddings,
@@ -367,6 +388,7 @@ class Model(hk.Module):
         fit_mask=fit_mask,
         bias_residue_mask=bias_residue_mask,
         history_anchor_mask=history_anchor_mask,
+        **ligand_kwargs,
     )
 
     # Compute dist_error_fn over all samples for distance error logging.

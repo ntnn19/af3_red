@@ -7,6 +7,54 @@ AF3-ReD is a derivative work of AF3, which is distributed under the Creative Com
 
 ## Usage
 
+### Selectable repulsion metric (v3)
+
+Add `--repulsion_metric=bisymrmsd` (alias `biSymRMSD`) or
+`--repulsion_metric=lddt_pli` to use a ligand-based energy. The default remains
+`ca_rmsd`. Both fixed holo references and generated history are supported;
+unscorable references are skipped with recorded reasons and no metric fallback.
+
+LDDT-PLI guidance uses an explicitly smooth surrogate, while exact
+mapping-conditioned scores are reported separately. Protein-only templates
+have no ligand pose and are skipped in ligand modes. Protein atom/chain
+correspondence is fixed: this is not unrestricted OpenStructure symmetry search.
+See [metric options and equations](docs/ligand_metrics.md),
+[public example](examples/ligand_metrics/README.md) and
+[v3 validation](docs/ligand_metrics_validation.md).
+
+### Template-derived repulsion
+
+This subsection and the original advanced-option descriptions below describe
+the default Cα mode. Ligand-mode differences are documented in the v3 guide.
+
+Reuse the templates in an existing AF3 JSON as fixed repulsion references while
+preserving their ordinary template conditioning:
+
+```bash
+python run_alphafold.py \
+  --json_path=input.json \
+  --repulsion_from_templates=true \
+  --bias_history=false \
+  --run_data_pipeline=false \
+  --model_dir="$MODEL_DIR" \
+  --output_dir="$OUTPUT_DIR"
+```
+
+No separate reference manifest is needed. See
+[template-derived repulsion](docs/template_repulsion.md) for selection,
+sequence-mismatch opt-in, independent-chain semantics, and validation limits.
+Both new template flags default false; existing modes remain available.
+
+### External-reference repulsion
+
+This extension can repel from explicitly mapped mmCIF structures from the first
+prediction seed, independently of ordinary templates. See
+[external-reference usage](docs/external_references.md) for the manifest format,
+MSA-free examples, controls, and limitations. Enable it with
+`--repulsion_references=references.json`; add `--bias_history=false` to use only
+the fixed external references. Without these options the original history-only
+path is retained.
+
 ### RTX PRO 6000 Blackwell compatibility port
 
 For this modified tree, follow [the Blackwell Docker guide](docs/blackwell.md)

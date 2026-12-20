@@ -28,6 +28,7 @@ import jax.numpy as jnp
 
 # AF3_ReD
 from alphafold3.model import bias
+from alphafold3.model import ligand_metrics
 
 # Carefully measured by averaging multimer training set.
 SIGMA_DATA = 16.0
@@ -318,6 +319,10 @@ def sample(
     cut_rmsd: float,
     bias_residue_mask: jnp.ndarray | None = None,
     history_anchor_mask: jnp.ndarray | None = None,
+    reference_atom_mask: jnp.ndarray | None = None,
+    ligand_metric_context: dict[str, jnp.ndarray] | None = None,
+    repulsion_metric: str = 'ca_rmsd',
+    repulsion_lddt_softness: float = 0.1,
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -338,6 +343,12 @@ def sample(
     (num_samples, num_tokens, max_atoms_per_token)
   """
 
+  if repulsion_metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
+    raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
+  if repulsion_metric != 'ca_rmsd' and (
+      reference_atom_mask is None or ligand_metric_context is None
+  ):
+    raise ValueError('Ligand repulsion requires atom masks and metric context.')
   mask = batch.predicted_structure_info.atom_mask
   # AF3_ReD
   atom_name_chars = batch.ref_structure.atom_name_chars
@@ -348,7 +359,10 @@ def sample(
   def apply_denoising_step(carry, noise_level):
     # AF3_ReD
     #key, positions, noise_level_prev = carry
-    key, positions, noise_level_prev, next_bias_mask = carry
+    if repulsion_metric == 'ca_rmsd':
+      key, positions, noise_level_prev, next_bias_mask = carry
+    else:
+      key, positions, noise_level_prev, next_bias_mask, reason_counts = carry
     key, key_noise, key_aug = jax.random.split(key, 3)
 
     positions = random_augmentation(
@@ -366,20 +380,31 @@ def sample(
     grad = (positions_noisy - positions_denoised) / t_hat
 
     # AF3_ReD
-    grad += bias.bias_grad(
-        positions_noisy,
-        bias_positions,
-        mask,
-        ca_mask,
-        bias_mask,
-        chain_id,
-        noise_level,
-        n_smooth,
-        bias_sigma,
-        bias_weight,
-        bias_tmin,
-        reference_residue_mask=bias_residue_mask,
-    )
+    if repulsion_metric == 'ca_rmsd':
+      grad += bias.bias_grad(
+          positions_noisy,
+          bias_positions,
+          mask,
+          ca_mask,
+          bias_mask,
+          chain_id,
+          noise_level,
+          n_smooth,
+          bias_sigma,
+          bias_weight,
+          bias_tmin,
+          reference_residue_mask=bias_residue_mask,
+      )
+    else:
+      ligand_grad, _, reasons = ligand_metrics.energy_and_grad(
+          positions_noisy, bias_positions, reference_atom_mask, bias_mask,
+          ligand_metric_context, repulsion_metric, noise_level,
+          bias_sigma, bias_weight, bias_tmin, repulsion_lddt_softness,
+      )
+      grad += ligand_grad
+      reason_counts += jax.nn.one_hot(
+          reasons, len(ligand_metrics.REASON_NAMES), dtype=jnp.int32
+      )
 
     d_t = noise_level - t_hat
     positions_out = positions_noisy + config.step_scale * d_t * grad
@@ -406,7 +431,10 @@ def sample(
 
     # AF3_ReD
     #return (key, positions_out, noise_level), positions_out
-    return (key, positions_out, noise_level, next_bias_mask), positions_out
+    next_carry = (key, positions_out, noise_level, next_bias_mask)
+    if repulsion_metric != 'ca_rmsd':
+      next_carry += (reason_counts,)
+    return next_carry, positions_out
 
   num_samples = config.num_samples
 
@@ -422,6 +450,11 @@ def sample(
       jnp.tile(noise_levels[None, 0], (num_samples,)),
       jnp.zeros((num_samples,), dtype=jnp.bool_),
   )
+  if repulsion_metric != 'ca_rmsd':
+    init += (jnp.zeros(
+        (num_samples, bias_positions.shape[0], len(ligand_metrics.REASON_NAMES)),
+        dtype=jnp.int32,
+    ),)
 
   apply_denoising_step = hk.vmap(
       apply_denoising_step, in_axes=(0, None), split_rng=(not hk.running_init())
@@ -429,10 +462,16 @@ def sample(
   result, _ = hk.scan(apply_denoising_step, init, noise_levels[1:], unroll=4)
   # AF3_ReD
   #_, positions_out, _ = result
-  _, positions_out, _, next_bias_mask = result
+  if repulsion_metric == 'ca_rmsd':
+    _, positions_out, _, next_bias_mask = result
+  else:
+    _, positions_out, _, next_bias_mask, reason_counts = result
 
   final_dense_atom_mask = jnp.tile(mask[None], (num_samples, 1, 1))
 
   # AF3_ReD
   #return {'atom_positions': positions_out, 'mask': final_dense_atom_mask}
-  return {'atom_positions': positions_out, 'mask': final_dense_atom_mask, 'bias_mask': next_bias_mask}
+  output = {'atom_positions': positions_out, 'mask': final_dense_atom_mask, 'bias_mask': next_bias_mask}
+  if repulsion_metric != 'ca_rmsd':
+    output['repulsion_reason_counts'] = reason_counts
+  return output
