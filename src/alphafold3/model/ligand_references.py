@@ -98,25 +98,108 @@ def _ccd_graph(component, ccd):
   return names, elements, _graph(names, elements, bonds)
 
 
+# Single-bond covalent radii in Angstrom for distance-based bond perception.
+_COVALENT_RADII = {
+    'B': .84, 'C': .77, 'N': .71, 'O': .66, 'F': .57, 'NA': 1.54, 'MG': 1.3,
+    'AL': 1.18, 'SI': 1.11, 'P': 1.07, 'S': 1.05, 'CL': 1.02, 'K': 2.03,
+    'CA': 1.38, 'ZN': 1.22, 'SE': 1.2, 'BR': 1.2, 'I': 1.39,
+}
+
+
+def _cif_component_smiles(text, component):
+  """Return the component's declared SMILES from the reference cif, or None."""
+  try:
+    mmcif = importlib.import_module('alphafold3.cpp').cif_dict.from_string(text)
+    ids = mmcif.get('_chem_comp.comp_id', [])
+    smiles = mmcif.get('_chem_comp.pdbx_smiles', [])
+    if isinstance(ids, str):
+      ids = [ids]
+    if isinstance(smiles, str):
+      smiles = [smiles]
+    for cid, smi in zip(ids, smiles, strict=True):
+      if cid == component and smi not in ('?', '.', ''):
+        return str(smi)
+  except (ValueError, TypeError, RuntimeError):
+    return None
+  return None
+
+
+def _distance_graph(names, elements, coords):
+  """Perceive single bonds from reference coordinates (last-resort route)."""
+  radii = [_COVALENT_RADII.get(str(element).upper()) for element in elements]
+  if any(radius is None for radius in radii):
+    raise Unscorable('no covalent radius for reference ligand element')
+  bonds = []
+  for i in range(len(names)):
+    for j in range(i + 1, len(names)):
+      distance = float(np.linalg.norm(coords[i] - coords[j]))
+      if distance <= radii[i] + radii[j] + .45:
+        bonds.append((names[i], names[j]))
+  return _graph(names, elements, bonds)
+
+
+def _reference_component_graph(text, res_name, chain, resid, atoms_by_residue):
+  """Synthesize a reference ligand graph when the CCD has no such component.
+
+  Primary route: the component's own `_chem_comp.pdbx_smiles` in the reference
+  cif, named exactly as AF3 names query SMILES so it matches the HETATM records.
+  Last-resort route: distance-based bond perception from the reference
+  coordinates.  Both routes are verified downstream against the observed
+  reference atoms and the query chemistry before any use.
+  """
+  smiles = _cif_component_smiles(text, res_name)
+  atoms = atoms_by_residue.get((chain, resid), [])
+  if smiles is not None:
+    try:
+      names, elements, graph = _smiles_graph(smiles)
+      observed = {a['atom_name'] for a in atoms
+                  if str(a['atom_element']).upper() not in ('H', 'D')}
+      if set(names) == observed:
+        return names, elements, graph, 'cif_smiles'
+      logging.info('Reference component %s SMILES names do not match the cif '
+                   'atoms; falling back to distance perception.', res_name)
+    except Unscorable as exc:
+      logging.info('Reference component %s SMILES route failed (%s); falling '
+                   'back to distance perception.', res_name, exc)
+  heavy = [a for a in atoms
+           if str(a['atom_element']).upper() not in ('H', 'D')]
+  names = [str(a['atom_name']) for a in heavy]
+  elements = [str(a['atom_element']) for a in heavy]
+  coords = np.asarray([[a['atom_x'], a['atom_y'], a['atom_z']] for a in heavy],
+                      np.float32)
+  if not np.isfinite(coords).all():
+    raise Unscorable('reference ligand has nonfinite coordinates')
+  graph = _distance_graph(names, elements, coords)
+  return names, elements, graph, 'cif_distances'
+
+
+def _smiles_graph(smiles):
+  """Heavy-atom graph from SMILES, using precisely AF3's graph-order naming."""
+  molecule = Chem.MolFromSmiles(smiles)
+  if molecule is None:
+    raise Unscorable('invalid ligand SMILES')
+  # Use precisely AF3's graph-order naming, including explicit H traversal.
+  molecule = Chem.AddHs(molecule)
+  counts = collections.Counter()
+  all_names = []
+  for atom in molecule.GetAtoms():
+    symbol = atom.GetSymbol().upper()
+    counts[symbol] += 1
+    all_names.append(f'{symbol}{counts[symbol]}')
+  heavy = [a.GetIdx() for a in molecule.GetAtoms() if a.GetAtomicNum() > 1]
+  names = [all_names[i] for i in heavy]
+  elements = [molecule.GetAtomWithIdx(i).GetSymbol() for i in heavy]
+  bonds = [(all_names[b.GetBeginAtomIdx()], all_names[b.GetEndAtomIdx()])
+           for b in molecule.GetBonds()]
+  return names, elements, _graph(names, elements, bonds)
+
+
 def _query_graph(chain, ccd):
   if getattr(chain, 'smiles', None) is not None:
-    molecule = Chem.MolFromSmiles(chain.smiles)
-    if molecule is None:
-      raise Unscorable('invalid query ligand SMILES')
-    # Use precisely AF3's graph-order naming, including explicit H traversal.
-    molecule = Chem.AddHs(molecule)
-    counts = collections.Counter()
-    all_names = []
-    for atom in molecule.GetAtoms():
-      symbol = atom.GetSymbol().upper()
-      counts[symbol] += 1
-      all_names.append(f'{symbol}{counts[symbol]}')
-    heavy = [a.GetIdx() for a in molecule.GetAtoms() if a.GetAtomicNum() > 1]
-    names = [all_names[i] for i in heavy]
-    elements = [molecule.GetAtomWithIdx(i).GetSymbol() for i in heavy]
-    bonds = [(all_names[b.GetBeginAtomIdx()], all_names[b.GetEndAtomIdx()])
-             for b in molecule.GetBonds()]
-    return names, elements, _graph(names, elements, bonds)
+    try:
+      return _smiles_graph(chain.smiles)
+    except Unscorable as exc:
+      raise Unscorable(f'invalid query ligand SMILES: {exc}') from exc
   codes = getattr(chain, 'ccd_ids', None)
   if codes is None or len(codes) != 1:
     raise Unscorable('only single-component query ligands are supported')
@@ -394,7 +477,21 @@ def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=Tru
     if sum(r['chain_id'] == chain for r in residues) != 1:
       continue
     try:
-      names, elements, graph = _ccd_graph(residue['res_name'], ccd)
+      try:
+        names, elements, graph = _ccd_graph(residue['res_name'], ccd)
+        route = 'ccd'
+      except Unscorable as exc:
+        if ccd.get(residue['res_name']) is not None:
+          raise
+        # Self-contained fallback: synthesize the component's graph from the
+        # reference cif itself when the CCD has no such entry (e.g. AF3 output
+        # components named LIG_<chain>).
+        names, elements, graph, route = _reference_component_graph(
+            text, residue['res_name'], chain, residue['res_id'],
+            atoms_by_residue)
+        logging.info(
+            'Reference component %s connectivity synthesized from the '
+            'reference cif (%s route).', residue['res_name'], route)
       mappings = _isomorphisms(graph, chemistry['graph'],
                                chemistry['max_symmetries'])
       if not mappings:
