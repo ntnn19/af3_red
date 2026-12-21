@@ -371,7 +371,8 @@ _REPULSION_LDDT_SOFTNESS = flags.DEFINE_float(
 _POCKET_BIAS = flags.DEFINE_bool(
     'pocket_bias', False,
     'Enable ligand-defined, spatially tapered guidance for the selected metric.'
-    ' Requires --repulsion_references; replaces C-alpha sequence smoothing.',
+    ' Uses manifest references, completed-seed history, or both;'
+    ' replaces C-alpha sequence smoothing.',
 )
 _POCKET_SOURCE = flags.DEFINE_enum(
     'pocket_source', 'reference', ['reference', 'noisy', 'combined'],
@@ -418,14 +419,14 @@ _BIAS_TMIN = flags.DEFINE_float(
 _BIAS_RESTRICT = flags.DEFINE_bool(
     'bias_restrict',
     True,
-    'Whether to restrict biasing forces to structures within a certain RMSD threshold'
-    'from the structures generated using the first random seed.',
+    'Restrict admission of later generated history using C-alpha RMSD to'
+    ' first-seed history anchors; does not gate current-sample biasing forces.',
 )
 _CUT_RMSD = flags.DEFINE_float(
     'cut_rmsd',
     0.5,
-    'RMSD cutoff (Å) that defines the vicinity for applying biasing forces.'
-    'Only effective when --bias_restrict is True.',
+    'C-alpha RMSD cutoff (Å) for later history admission relative to first-seed'
+    ' anchors. Only effective when --bias_restrict is True; not a force cutoff.',
     lower_bound=0.0,
 )
 _PLDDT_MIN = flags.DEFINE_float(
@@ -467,8 +468,14 @@ def _validate_repulsion_options() -> str:
     raise ValueError('--pocket_radius must be finite and nonnegative.')
   if not np.isfinite(_POCKET_FALLOFF.value) or _POCKET_FALLOFF.value <= 0:
     raise ValueError('--pocket_falloff must be positive and finite.')
-  if pocket_enabled and not _REPULSION_REFERENCES.value:
-    raise ValueError('--pocket_bias requires --repulsion_references.')
+  if pocket_enabled:
+    manifest = _REPULSION_REFERENCES.value
+    if manifest is None and not _BIAS_HISTORY.value:
+      raise ValueError(
+          '--pocket_bias requires --repulsion_references when --bias_history=false.')
+    if manifest is not None and (
+        not isinstance(manifest, str) or not manifest.strip()):
+      raise ValueError('--repulsion_references must be a nonempty manifest path.')
   if not pocket_enabled and (
       _POCKET_SOURCE.value != 'reference' or _POCKET_RADIUS.value != 6.0
       or _POCKET_FALLOFF.value != 4.0
@@ -775,6 +782,7 @@ def predict_structure(
         print('Pocket guidance enabled: source=' + _POCKET_SOURCE.value
               + '; n_smooth is unused (spatial taper replaces sequence smoothing).')
       reference_bank.validate_layout(example)
+      bank_state = reference_bank.state_diagnostic(seed, phase='before_sampling')
       result = model_runner.run_inference(
           example, rng_key, jnp.asarray(reference_bank.positions),
           jnp.asarray(reference_bank.active), fit_mask,
@@ -789,7 +797,8 @@ def predict_structure(
         plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
       reference_bank.add_seed(result, plddt_mask, seed=seed)
       repulsion_diagnostics = [
-          *reference_bank.diagnostics[diagnostic_start:], *scores
+          bank_state, *reference_bank.diagnostics[diagnostic_start:], *scores,
+          reference_bank.state_diagnostic(seed, phase='after_admission'),
       ]
     elif metric != 'ca_rmsd':
       # Ligand metrics always use the atom-aware bank, including history-only

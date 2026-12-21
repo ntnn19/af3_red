@@ -65,6 +65,8 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
   Call diagnose_seed BEFORE add_seed, exactly once per completed seed. The
   first completed seed remains the CA history anchor; subsequent admission
   honors diffusion_samples.bias_mask. No prediction conditioning is modified.
+  Without a manifest, history may bootstrap an initially inactive bank; pocket
+  source remains independent of where the repulsion conformations came from.
   """
   reference_weights: np.ndarray | None = None
   source: str = 'reference'
@@ -73,10 +75,12 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
   _metadata: list = dataclasses.field(default_factory=list)
   _guidance_scorer: object = None
   _weight_scorer: object = None
+  _manifest_supplied: bool = False
+  _templates_enabled: bool = False
 
   @classmethod
   def create(cls, example, *, fold_input, ccd, metric, num_seeds, num_samples,
-             fit_mask, manifest_path, from_templates=False,
+             fit_mask, manifest_path=None, from_templates=False,
              allow_template_sequence_mismatch=False, history_enabled=True,
              ligand_chain=None, max_symmetries=4096, softness=.1,
              source='reference', radius=6., falloff=4.):
@@ -94,10 +98,13 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
     softness = _positive_scalar(softness, 'softness')
     radius = _positive_scalar(radius, 'radius', zero=True)
     falloff = _positive_scalar(falloff, 'falloff')
-    if manifest_path is None or not isinstance(manifest_path, (str, Path)):
-      raise ValueError('Pocket guidance requires a reference manifest path.')
-    if not str(manifest_path).strip():
-      raise ValueError('Pocket guidance requires a reference manifest path.')
+    if manifest_path is None:
+      if not history_enabled:
+        raise ValueError('Pocket guidance requires a reference manifest path '
+                         'when history is disabled.')
+    elif (not isinstance(manifest_path, (str, Path))
+          or not str(manifest_path).strip()):
+      raise ValueError('Pocket guidance requires a nonempty reference manifest path.')
     context, chemistry, query_reason = lr.make_context(
         example, fold_input, ccd, fit_mask, ligand_chain=ligand_chain,
         max_symmetries=max_symmetries)
@@ -105,7 +112,7 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
       raise ValueError(
           'Pocket guidance requires a supported query ligand: '
           + (query_reason or 'unsupported query ligand'))
-    entries = lr._read_manifest(manifest_path)
+    entries = [] if manifest_path is None else lr._read_manifest(manifest_path)
     manifest_count = len(entries)
     if from_templates:
       entries.extend(lr._template_entries(
@@ -141,7 +148,9 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
         _target_mask=mask.copy(), _fixed_reasons=[None] * len(entries),
         reference_weights=np.zeros((capacity, mask.shape[0]), np.float32),
         source=source, radius=radius, falloff=falloff,
-        _metadata=[{} for _ in range(capacity)])
+        _metadata=[{} for _ in range(capacity)],
+        _manifest_supplied=manifest_path is not None,
+        _templates_enabled=bool(from_templates))
     if capacity > len(entries):
       bank.history_anchor_mask[len(entries):len(entries)+num_samples] = True
     require_ligand = not (source == 'noisy' and metric == 'ca_rmsd')
@@ -186,12 +195,42 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
         record.update(status='skipped', reason=str(exc))
         logging.warning('Pocket reference %s skipped: %s', entry['name'], exc)
       bank.diagnostics.append(record)
-    if not bank.active[:manifest_count].any():
+    if manifest_path is not None and not bank.active[:manifest_count].any():
       details = '; '.join(
           f'{names[i]}: {bank._fixed_reasons[i]}' for i in range(manifest_count))
       raise ValueError('Pocket guidance requires at least one usable manifest '
                        'reference' + (f': {details}' if details else '.'))
+    if history_enabled and num_seeds == 1 and not bank.active.any():
+      logging.warning(
+          'Single-seed pocket run has no history guidance: no completed earlier '
+          'seed can supply a reference; the bank remains empty.')
     return bank
+
+  def state_diagnostic(self, seed, *, phase):
+    """Report available references, never infer diffusion-time force application."""
+    fixed = int(np.count_nonzero(self.active[:self.external_count]))
+    history = int(np.count_nonzero(self.active[self.external_count:]))
+    history_capacity = len(self.active) - self.external_count
+    sources = (
+        (['manifest'] if self._manifest_supplied else [])
+        + (['template'] if self._templates_enabled else [])
+        + (['history'] if self.history_enabled else []))
+    if fixed + history:
+      state = 'ready'
+    elif not history_capacity:
+      state = 'no_history_capacity'
+    elif self._next_seed == 0:
+      state = 'awaiting_completed_seed'
+    else:
+      state = 'no_eligible_references'
+    return dict(
+        event='bank_state', seed=int(seed), phase=phase,
+        metric=self.metric, source=self.source, bank_sources=sources,
+        history_enabled=self.history_enabled, capacity=len(self.active),
+        history_capacity=history_capacity, active_fixed_references=fixed,
+        active_history_references=history, active_references=fixed + history,
+        empty=not (fixed + history), bootstrap_state=state,
+        evaluation_scope='bank_availability_not_force_application')
 
   def _weights(self, positions, observed):
     if self._weight_scorer is None:
