@@ -232,6 +232,10 @@ class Model(hk.Module):
     cut_rmsd: float = 0.5
     repulsion_metric: str = 'ca_rmsd'
     repulsion_lddt_softness: float = 0.1
+    pocket_bias_enabled: bool = False
+    pocket_source: str = 'reference'
+    pocket_radius: float = 6.0
+    pocket_falloff: float = 4.0
 
   def __init__(self, config: Config, name: str = 'diffuser'):
     super().__init__(name=name)
@@ -264,6 +268,7 @@ class Model(hk.Module):
       history_anchor_mask: jnp.ndarray | None = None,
       reference_atom_mask: jnp.ndarray | None = None,
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
+      pocket_reference_weights: jnp.ndarray | None = None,
   ) -> dict[str, jnp.ndarray]:
     denoising_step = functools.partial(
         self.diffusion_module,
@@ -280,12 +285,21 @@ class Model(hk.Module):
     #    config=sample_config,
     #)
     ligand_kwargs = {}
-    if self.config.repulsion_metric != 'ca_rmsd':
+    if (self.config.repulsion_metric != 'ca_rmsd'
+        or getattr(self.config, 'pocket_bias_enabled', False)):
       ligand_kwargs = dict(
           repulsion_metric=self.config.repulsion_metric,
           repulsion_lddt_softness=self.config.repulsion_lddt_softness,
           reference_atom_mask=reference_atom_mask,
           ligand_metric_context=ligand_metric_context,
+      )
+    if getattr(self.config, 'pocket_bias_enabled', False):
+      ligand_kwargs.update(
+          pocket_bias_enabled=True,
+          pocket_source=self.config.pocket_source,
+          pocket_radius=self.config.pocket_radius,
+          pocket_falloff=self.config.pocket_falloff,
+          pocket_reference_weights=pocket_reference_weights,
       )
     sample = diffusion_head.sample(
         denoising_step=denoising_step,
@@ -320,6 +334,7 @@ class Model(hk.Module):
       history_anchor_mask: jnp.ndarray | None = None,
       reference_atom_mask: jnp.ndarray | None = None,
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
+      pocket_reference_weights: jnp.ndarray | None = None,
   ) -> ModelResult:
     if key is None:
       key = hk.next_rng_key()
@@ -374,11 +389,14 @@ class Model(hk.Module):
     #    sample_config=self.config.heads.diffusion.eval,
     #)
     ligand_kwargs = {}
-    if self.config.repulsion_metric != 'ca_rmsd':
+    if (self.config.repulsion_metric != 'ca_rmsd'
+        or getattr(self.config, 'pocket_bias_enabled', False)):
       ligand_kwargs = dict(
           reference_atom_mask=reference_atom_mask,
           ligand_metric_context=ligand_metric_context,
       )
+      if getattr(self.config, 'pocket_bias_enabled', False):
+        ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
     samples = self._sample_diffusion(
         batch,
         embeddings,

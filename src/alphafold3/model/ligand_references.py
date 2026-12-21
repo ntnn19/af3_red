@@ -321,7 +321,7 @@ def _crosslinked_ligand(text, ligand_chain):
   return False
 
 
-def _map_fixed(entry, example, fold_input, ccd, chemistry):
+def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=True):
   if chemistry is None:
     raise Unscorable('query ligand chemistry unavailable')
   text = entry.get('_mmcif')
@@ -378,6 +378,8 @@ def _map_fixed(entry, example, fold_input, ccd, chemistry):
           raise Unscorable('nonfinite observed protein reference coordinate')
         positions.reshape(-1, 3)[slot] = xyz
         observed.flat[slot] = True
+  if not require_ligand:
+    return positions, observed
   # Whole nonpolymer chains with one residue are eligible reference ligands.
   candidates = []
   selector = entry.get('referenceLigandChain')

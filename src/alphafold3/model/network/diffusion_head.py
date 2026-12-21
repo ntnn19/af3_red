@@ -29,6 +29,7 @@ import jax.numpy as jnp
 # AF3_ReD
 from alphafold3.model import bias
 from alphafold3.model import ligand_metrics
+from alphafold3.model import pocket_bias
 
 # Carefully measured by averaging multimer training set.
 SIGMA_DATA = 16.0
@@ -323,6 +324,11 @@ def sample(
     ligand_metric_context: dict[str, jnp.ndarray] | None = None,
     repulsion_metric: str = 'ca_rmsd',
     repulsion_lddt_softness: float = 0.1,
+    pocket_bias_enabled: bool = False,
+    pocket_source: str = 'reference',
+    pocket_radius: float = 6.0,
+    pocket_falloff: float = 4.0,
+    pocket_reference_weights: jnp.ndarray | None = None,
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -345,10 +351,13 @@ def sample(
 
   if repulsion_metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
-  if repulsion_metric != 'ca_rmsd' and (
+  if (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
       reference_atom_mask is None or ligand_metric_context is None
   ):
     raise ValueError('Ligand repulsion requires atom masks and metric context.')
+  if pocket_bias_enabled and pocket_reference_weights is None:
+    raise ValueError('Pocket guidance requires cached reference weights.')
+  track_reasons = repulsion_metric != 'ca_rmsd' or pocket_bias_enabled
   mask = batch.predicted_structure_info.atom_mask
   # AF3_ReD
   atom_name_chars = batch.ref_structure.atom_name_chars
@@ -359,7 +368,7 @@ def sample(
   def apply_denoising_step(carry, noise_level):
     # AF3_ReD
     #key, positions, noise_level_prev = carry
-    if repulsion_metric == 'ca_rmsd':
+    if not track_reasons:
       key, positions, noise_level_prev, next_bias_mask = carry
     else:
       key, positions, noise_level_prev, next_bias_mask, reason_counts = carry
@@ -380,7 +389,19 @@ def sample(
     grad = (positions_noisy - positions_denoised) / t_hat
 
     # AF3_ReD
-    if repulsion_metric == 'ca_rmsd':
+    if pocket_bias_enabled:
+      pocket_grad, _, reasons = pocket_bias.energy_and_grad(
+          positions_noisy, bias_positions, reference_atom_mask, bias_mask,
+          ligand_metric_context, repulsion_metric, noise_level,
+          bias_sigma, bias_weight, bias_tmin, repulsion_lddt_softness,
+          reference_weights=pocket_reference_weights, source=pocket_source,
+          radius=pocket_radius, falloff=pocket_falloff,
+      )
+      grad += pocket_grad
+      reason_counts += jax.nn.one_hot(
+          reasons, len(ligand_metrics.REASON_NAMES), dtype=jnp.int32
+      )
+    elif repulsion_metric == 'ca_rmsd':
       grad += bias.bias_grad(
           positions_noisy,
           bias_positions,
@@ -432,7 +453,7 @@ def sample(
     # AF3_ReD
     #return (key, positions_out, noise_level), positions_out
     next_carry = (key, positions_out, noise_level, next_bias_mask)
-    if repulsion_metric != 'ca_rmsd':
+    if track_reasons:
       next_carry += (reason_counts,)
     return next_carry, positions_out
 
@@ -450,7 +471,7 @@ def sample(
       jnp.tile(noise_levels[None, 0], (num_samples,)),
       jnp.zeros((num_samples,), dtype=jnp.bool_),
   )
-  if repulsion_metric != 'ca_rmsd':
+  if track_reasons:
     init += (jnp.zeros(
         (num_samples, bias_positions.shape[0], len(ligand_metrics.REASON_NAMES)),
         dtype=jnp.int32,
@@ -462,7 +483,7 @@ def sample(
   result, _ = hk.scan(apply_denoising_step, init, noise_levels[1:], unroll=4)
   # AF3_ReD
   #_, positions_out, _ = result
-  if repulsion_metric == 'ca_rmsd':
+  if not track_reasons:
     _, positions_out, _, next_bias_mask = result
   else:
     _, positions_out, _, next_bias_mask, reason_counts = result
@@ -472,6 +493,6 @@ def sample(
   # AF3_ReD
   #return {'atom_positions': positions_out, 'mask': final_dense_atom_mask}
   output = {'atom_positions': positions_out, 'mask': final_dense_atom_mask, 'bias_mask': next_bias_mask}
-  if repulsion_metric != 'ca_rmsd':
+  if track_reasons:
     output['repulsion_reason_counts'] = reason_counts
   return output

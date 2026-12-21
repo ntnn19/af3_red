@@ -60,6 +60,7 @@ from alphafold3.model import bias
 from alphafold3.model import external_references
 from alphafold3.model import ligand_references
 from alphafold3.model import repulsion_bank
+from alphafold3.model import pocket_references
 
 _HOME_DIR = pathlib.Path(os.environ.get('HOME'))
 _DEFAULT_MODEL_DIR = _HOME_DIR / 'models'
@@ -367,6 +368,26 @@ _REPULSION_LDDT_SOFTNESS = flags.DEFINE_float(
     ' Must retain its default with ca_rmsd.',
 )
 
+_POCKET_BIAS = flags.DEFINE_bool(
+    'pocket_bias', False,
+    'Enable ligand-defined, spatially tapered guidance for the selected metric.'
+    ' Requires --repulsion_references; replaces C-alpha sequence smoothing.',
+)
+_POCKET_SOURCE = flags.DEFINE_enum(
+    'pocket_source', 'reference', ['reference', 'noisy', 'combined'],
+    'Pocket location: each reference ligand, current noisy protein/ligand, or'
+    ' their smooth union. Moving weights are frozen within each gradient call.',
+)
+_POCKET_RADIUS = flags.DEFINE_float(
+    'pocket_radius', 6.0,
+    'Full-influence core radius in Angstroms; separate from --bias_sigma.',
+    lower_bound=0.0,
+)
+_POCKET_FALLOFF = flags.DEFINE_float(
+    'pocket_falloff', 4.0,
+    'Positive Gaussian spatial falloff length in Angstroms outside the core.',
+)
+
 _N_SMOOTH = flags.DEFINE_integer(
     'n_smooth',
     10,
@@ -439,12 +460,27 @@ def _validate_repulsion_options() -> str:
   softness = _REPULSION_LDDT_SOFTNESS.value
   if not np.isfinite(softness) or softness <= 0:
     raise ValueError('--repulsion_lddt_softness must be positive and finite.')
-  if metric == 'ca_rmsd' and (
+  pocket_enabled = _POCKET_BIAS.value
+  if _POCKET_SOURCE.value not in ('reference', 'noisy', 'combined'):
+    raise ValueError('--pocket_source must be reference, noisy, or combined.')
+  if not np.isfinite(_POCKET_RADIUS.value) or _POCKET_RADIUS.value < 0:
+    raise ValueError('--pocket_radius must be finite and nonnegative.')
+  if not np.isfinite(_POCKET_FALLOFF.value) or _POCKET_FALLOFF.value <= 0:
+    raise ValueError('--pocket_falloff must be positive and finite.')
+  if pocket_enabled and not _REPULSION_REFERENCES.value:
+    raise ValueError('--pocket_bias requires --repulsion_references.')
+  if not pocket_enabled and (
+      _POCKET_SOURCE.value != 'reference' or _POCKET_RADIUS.value != 6.0
+      or _POCKET_FALLOFF.value != 4.0
+  ):
+    raise ValueError('Nondefault pocket options require --pocket_bias=true.')
+  if metric == 'ca_rmsd' and not pocket_enabled and (
       chain is not None or max_symmetries != 4096 or softness != 0.1
   ):
     raise ValueError(
         'Nondefault ligand-only repulsion options require'
-        ' --repulsion_metric=bisymrmsd or --repulsion_metric=lddt_pli.'
+        ' --repulsion_metric=bisymrmsd, --repulsion_metric=lddt_pli,'
+        ' or --pocket_bias=true.'
     )
   return metric
 
@@ -463,6 +499,10 @@ def make_model_config(
     return_embeddings: bool = False,
     repulsion_metric: str = 'ca_rmsd',
     repulsion_lddt_softness: float = 0.1,
+    pocket_bias_enabled: bool = False,
+    pocket_source: str = 'reference',
+    pocket_radius: float = 6.0,
+    pocket_falloff: float = 4.0,
 ) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
   if repulsion_metric == 'biSymRMSD':
@@ -471,6 +511,12 @@ def make_model_config(
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
   if not np.isfinite(repulsion_lddt_softness) or repulsion_lddt_softness <= 0:
     raise ValueError('repulsion_lddt_softness must be positive and finite.')
+  if pocket_source not in ('reference', 'noisy', 'combined'):
+    raise ValueError('pocket_source must be reference, noisy, or combined.')
+  if not np.isfinite(pocket_radius) or pocket_radius < 0:
+    raise ValueError('pocket_radius must be finite and nonnegative.')
+  if not np.isfinite(pocket_falloff) or pocket_falloff <= 0:
+    raise ValueError('pocket_falloff must be positive and finite.')
   config = model.Model.Config()
   config.global_config.flash_attention_implementation = (
       flash_attention_implementation
@@ -486,6 +532,10 @@ def make_model_config(
   config.return_embeddings = return_embeddings
   config.repulsion_metric = repulsion_metric
   config.repulsion_lddt_softness = repulsion_lddt_softness
+  config.pocket_bias_enabled = pocket_bias_enabled
+  config.pocket_source = pocket_source
+  config.pocket_radius = pocket_radius
+  config.pocket_falloff = pocket_falloff
   return config
 
 
@@ -522,13 +572,17 @@ class ModelRunner:
         batch, bias_positions, bias_mask, fit_mask,
         bias_residue_mask=None, history_anchor_mask=None,
         reference_atom_mask=None, ligand_metric_context=None,
+        pocket_reference_weights=None,
     ):
       ligand_kwargs = {}
-      if self._model_config.repulsion_metric != 'ca_rmsd':
+      if (self._model_config.repulsion_metric != 'ca_rmsd'
+          or getattr(self._model_config, 'pocket_bias_enabled', False)):
         ligand_kwargs = dict(
             reference_atom_mask=reference_atom_mask,
             ligand_metric_context=ligand_metric_context,
         )
+      if getattr(self._model_config, 'pocket_bias_enabled', False):
+        ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
       return model.Model(self._model_config)(
           batch, bias_positions=bias_positions, bias_mask=bias_mask,
           fit_mask=fit_mask, bias_residue_mask=bias_residue_mask,
@@ -551,6 +605,7 @@ class ModelRunner:
       history_anchor_mask: jnp.ndarray | None = None,
       reference_atom_mask: jnp.ndarray | None = None,
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
+      pocket_reference_weights: jnp.ndarray | None = None,
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
     featurised_example = jax.device_put(
@@ -568,6 +623,8 @@ class ModelRunner:
           reference_atom_mask=reference_atom_mask,
           ligand_metric_context=ligand_metric_context,
       )
+    if pocket_reference_weights is not None:
+      ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
     result = self._model(
         rng_key, featurised_example, bias_positions, bias_mask, fit_mask,
         bias_residue_mask, history_anchor_mask,
@@ -692,7 +749,49 @@ def predict_structure(
     rng_key = jax.random.PRNGKey(seed)
     repulsion_diagnostics = None
 
-    if metric != 'ca_rmsd':
+    if _POCKET_BIAS.value:
+      fit_mask = bias.create_fit_mask(
+          example, fit_all, fit_chain, bias.init_plddt_mask(example)
+      )
+      diagnostic_start = (
+          len(reference_bank.diagnostics) if reference_bank is not None else 0
+      )
+      if reference_bank is None:
+        reference_bank = pocket_references.PocketRepulsionBank.create(
+            example, fold_input=fold_input, ccd=ccd, metric=metric,
+            num_seeds=num_seeds, num_samples=num_samples, fit_mask=fit_mask,
+            manifest_path=_REPULSION_REFERENCES.value,
+            from_templates=_REPULSION_FROM_TEMPLATES.value,
+            allow_template_sequence_mismatch=(
+                _REPULSION_ALLOW_TEMPLATE_SEQUENCE_MISMATCH.value
+            ),
+            history_enabled=_BIAS_HISTORY.value,
+            ligand_chain=_REPULSION_LIGAND_CHAIN.value,
+            max_symmetries=_REPULSION_MAX_SYMMETRIES.value,
+            softness=_REPULSION_LDDT_SOFTNESS.value,
+            source=_POCKET_SOURCE.value, radius=_POCKET_RADIUS.value,
+            falloff=_POCKET_FALLOFF.value,
+        )
+        print('Pocket guidance enabled: source=' + _POCKET_SOURCE.value
+              + '; n_smooth is unused (spatial taper replaces sequence smoothing).')
+      reference_bank.validate_layout(example)
+      result = model_runner.run_inference(
+          example, rng_key, jnp.asarray(reference_bank.positions),
+          jnp.asarray(reference_bank.active), fit_mask,
+          bias_residue_mask=jnp.asarray(reference_bank.residue_mask),
+          history_anchor_mask=jnp.asarray(reference_bank.history_anchor_mask),
+          reference_atom_mask=jnp.asarray(reference_bank.atom_mask),
+          ligand_metric_context=reference_bank.context,
+          pocket_reference_weights=jnp.asarray(reference_bank.reference_weights),
+      )
+      scores = reference_bank.diagnose_seed(result, seed)
+      if seed_index == 0:
+        plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
+      reference_bank.add_seed(result, plddt_mask, seed=seed)
+      repulsion_diagnostics = [
+          *reference_bank.diagnostics[diagnostic_start:], *scores
+      ]
+    elif metric != 'ca_rmsd':
       # Ligand metrics always use the atom-aware bank, including history-only
       # runs and empty/all-skipped fixed banks. Fit selection remains separate
       # from first-seed confidence and never masks the ligand energy gradient.
@@ -1203,6 +1302,10 @@ def main(_):
             return_embeddings=_SAVE_EMBEDDINGS.value,
             repulsion_metric=metric,
             repulsion_lddt_softness=_REPULSION_LDDT_SOFTNESS.value,
+            pocket_bias_enabled=_POCKET_BIAS.value,
+            pocket_source=_POCKET_SOURCE.value,
+            pocket_radius=_POCKET_RADIUS.value,
+            pocket_falloff=_POCKET_FALLOFF.value,
         ),
         device=devices[_GPU_DEVICE.value],
         model_dir=pathlib.Path(MODEL_DIR.value),
