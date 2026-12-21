@@ -320,7 +320,8 @@ def _mobility(gradient, positions, reference, reference_mask, context,
 def energy_and_grad(positions, references, reference_atom_masks, active,
                     context: Mapping[str, object], metric, noise_level, sigma,
                     weight, bias_tmin, softness=.1, *, reference_weights,
-                    source="reference", radius=6., falloff=4.):
+                    source="reference", radius=6., falloff=4.,
+                    mode="repel"):
     """Return ``(update[T,A,3], valid[K], reason[K])`` with positive drift sign.
 
     Region sources: cached reference, current noisy ligand geometry (computed
@@ -334,8 +335,15 @@ def energy_and_grad(positions, references, reference_atom_masks, active,
 
     Reference scalars are differentiated *inside* a forward scan, with mobility
     applied before summation, avoiding a K-reference reverse-mode tape.
+
+    ``mode='attract'`` returns exactly the negated update (pulling predictions
+    toward the references instead of pushing them away); region computation,
+    gates, validity and reason codes are unchanged.
     """
     metric = _metric_name(metric)
+    if mode not in ("repel", "attract"):
+        raise ValueError(f"Unknown bias mode: {mode!r}.")
+    direction = 1.0 if mode == "repel" else -1.0
     if source not in ("reference", "noisy", "combined"):
         raise ValueError("source must be reference, noisy, or combined")
     positions, references = jnp.asarray(positions), jnp.asarray(references)
@@ -454,4 +462,4 @@ def energy_and_grad(positions, references, reference_atom_masks, active,
     update, (valid, reasons) = lax.scan(
         reference_step, zero,
         (references, reference_atom_masks, active, reference_weights))
-    return update, valid, reasons
+    return direction * update, valid, reasons

@@ -329,6 +329,7 @@ def sample(
     pocket_radius: float = 6.0,
     pocket_falloff: float = 4.0,
     pocket_reference_weights: jnp.ndarray | None = None,
+    bias_mode: str = 'repel',
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -351,6 +352,8 @@ def sample(
 
   if repulsion_metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
+  if bias_mode not in ('repel', 'attract'):
+    raise ValueError(f'Unknown bias mode: {bias_mode!r}.')
   if (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
       reference_atom_mask is None or ligand_metric_context is None
   ):
@@ -395,7 +398,7 @@ def sample(
           ligand_metric_context, repulsion_metric, noise_level,
           bias_sigma, bias_weight, bias_tmin, repulsion_lddt_softness,
           reference_weights=pocket_reference_weights, source=pocket_source,
-          radius=pocket_radius, falloff=pocket_falloff,
+          radius=pocket_radius, falloff=pocket_falloff, mode=bias_mode,
       )
       grad += pocket_grad
       reason_counts += jax.nn.one_hot(
@@ -415,12 +418,14 @@ def sample(
           bias_weight,
           bias_tmin,
           reference_residue_mask=bias_residue_mask,
+          mode=bias_mode,
       )
     else:
       ligand_grad, _, reasons = ligand_metrics.energy_and_grad(
           positions_noisy, bias_positions, reference_atom_mask, bias_mask,
           ligand_metric_context, repulsion_metric, noise_level,
           bias_sigma, bias_weight, bias_tmin, repulsion_lddt_softness,
+          mode=bias_mode,
       )
       grad += ligand_grad
       reason_counts += jax.nn.one_hot(

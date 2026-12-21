@@ -422,6 +422,15 @@ _BIAS_RESTRICT = flags.DEFINE_bool(
     'Restrict admission of later generated history using C-alpha RMSD to'
     ' first-seed history anchors; does not gate current-sample biasing forces.',
 )
+_BIAS_MODE = flags.DEFINE_string(
+    'bias_mode',
+    'repel',
+    'Direction of the Gaussian bias force relative to the fixed reference bank.'
+    ' repel pushes predictions away from the references (original AF3-ReD'
+    ' behavior); attract pulls predictions toward them (sign-flipped update),'
+    ' e.g. to amplify a discovered conformation or pose. Attraction uses fixed'
+    ' references only and requires --bias_history=false.',
+)
 _CUT_RMSD = flags.DEFINE_float(
     'cut_rmsd',
     0.5,
@@ -448,6 +457,14 @@ def _validate_repulsion_options() -> str:
     metric = 'bisymrmsd'
   if metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
     raise ValueError(f'Unknown --repulsion_metric: {metric!r}.')
+  if _BIAS_MODE.value not in ('repel', 'attract'):
+    raise ValueError(f'Unknown --bias_mode: {_BIAS_MODE.value!r}.')
+  if _BIAS_MODE.value == 'attract' and _BIAS_HISTORY.value:
+    raise ValueError(
+        '--bias_mode=attract requires --bias_history=false: attraction to a'
+        ' run\'s own earlier seeds would collapse sampling onto the dominant'
+        ' basin. Use fixed references (manifest and/or template-derived).'
+    )
   chain = _REPULSION_LIGAND_CHAIN.value
   if chain is not None and (not isinstance(chain, str) or not chain.strip()):
     raise ValueError('--repulsion_ligand_chain must be a nonempty chain ID.')
@@ -510,12 +527,15 @@ def make_model_config(
     pocket_source: str = 'reference',
     pocket_radius: float = 6.0,
     pocket_falloff: float = 4.0,
+    bias_mode: str = 'repel',
 ) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
   if repulsion_metric == 'biSymRMSD':
     repulsion_metric = 'bisymrmsd'
   if repulsion_metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
+  if bias_mode not in ('repel', 'attract'):
+    raise ValueError(f'Unknown bias mode: {bias_mode!r}.')
   if not np.isfinite(repulsion_lddt_softness) or repulsion_lddt_softness <= 0:
     raise ValueError('repulsion_lddt_softness must be positive and finite.')
   if pocket_source not in ('reference', 'noisy', 'combined'):
@@ -543,6 +563,7 @@ def make_model_config(
   config.pocket_source = pocket_source
   config.pocket_radius = pocket_radius
   config.pocket_falloff = pocket_falloff
+  config.bias_mode = bias_mode
   return config
 
 
@@ -1315,6 +1336,7 @@ def main(_):
             pocket_source=_POCKET_SOURCE.value,
             pocket_radius=_POCKET_RADIUS.value,
             pocket_falloff=_POCKET_FALLOFF.value,
+            bias_mode=_BIAS_MODE.value,
         ),
         device=devices[_GPU_DEVICE.value],
         model_dir=pathlib.Path(MODEL_DIR.value),

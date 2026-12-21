@@ -453,6 +453,7 @@ def energy_and_grad(
     weight,
     bias_tmin,
     softness=0.1,
+    mode="repel",
 ):
     """Return ``(dV/dpositions, valid[K], reason_code[K])``.
 
@@ -461,8 +462,14 @@ def energy_and_grad(
     reverse-mode history tape).  Inactive, invalid and nonfinite-gradient
     references contribute exactly zero.  Empty banks are valid inputs.  The
     noise/zero-weight gate suppresses energy, not structural score validity.
+    ``mode='attract'`` returns exactly the negated gradient (ascent on the
+    same potential, pulling predictions toward the references); validity,
+    reason codes and all gates are unchanged.
     """
     metric = _metric_name(metric)
+    if mode not in ("repel", "attract"):
+        raise ValueError(f"Unknown bias mode: {mode!r}.")
+    direction = 1.0 if mode == "repel" else -1.0
     positions = jnp.asarray(positions)
     references = jnp.asarray(references)
     reference_atom_masks = jnp.asarray(reference_atom_masks)
@@ -535,4 +542,4 @@ def energy_and_grad(
     gradient, (valid, reasons) = lax.scan(
         reference_step, gradient_zero,
         (references, reference_atom_masks, active))
-    return gradient, valid, reasons
+    return direction * gradient, valid, reasons

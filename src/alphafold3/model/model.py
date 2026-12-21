@@ -236,6 +236,7 @@ class Model(hk.Module):
     pocket_source: str = 'reference'
     pocket_radius: float = 6.0
     pocket_falloff: float = 4.0
+    bias_mode: str = 'repel'
 
   def __init__(self, config: Config, name: str = 'diffuser'):
     super().__init__(name=name)
@@ -317,6 +318,7 @@ class Model(hk.Module):
         cut_rmsd=self.config.cut_rmsd,
         bias_residue_mask=bias_residue_mask,
         history_anchor_mask=history_anchor_mask,
+        bias_mode=getattr(self.config, 'bias_mode', 'repel'),
         **ligand_kwargs,
     )
     return sample

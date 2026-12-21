@@ -188,6 +188,7 @@ def bias_grad(
     weight : float,
     bias_tmin : float,
     reference_residue_mask: jnp.ndarray | None = None,
+    mode: str = 'repel',
 ) -> jnp.ndarray:
     """
     Calculate biasing forces.
@@ -204,10 +205,17 @@ def bias_grad(
       sigma: width of the biasing Gaussian potential
       weight: strength of the biasing Gaussian potential
       bias_tmin: minimum noise level below which no biasing force is applied
+      mode: 'repel' pushes predictions away from the references (original
+        AF3-ReD behavior); 'attract' pulls predictions toward the references
+        by returning exactly the negated update. Gates, validity, smoothing
+        and diagnostics are identical in both modes.
 
     Returns:
       grad: biasing forces, shape (N_res, 24, 3)
     """
+    if mode not in ('repel', 'attract'):
+        raise ValueError(f'Unknown bias mode: {mode!r}.')
+    direction = 1.0 if mode == 'repel' else -1.0
 
     if bias_positions.shape[0] == 0:
         return jnp.zeros_like(positions)
@@ -215,7 +223,7 @@ def bias_grad(
         return _masked_bias_grad(
             positions, bias_positions, mask, ca_mask, bias_mask, chain_id,
             noise_level, n_smooth, sigma, weight, bias_tmin,
-            reference_residue_mask,
+            reference_residue_mask, mode,
         )
 
     num_ca = jnp.maximum(jnp.sum(ca_mask), 1)
@@ -245,7 +253,7 @@ def bias_grad(
     bias_exp = bias_exp[:, None, None, None] # (N_bias, 1, 1, 1)
     grad = - weight * jnp.sum(bias_exp * diffs_smoothed, axis=0) / (num_ca * (sigma + noise_level)**2)  # (N_res, 24, 3)
 
-    return grad * (noise_level > bias_tmin)
+    return direction * grad * (noise_level > bias_tmin)
 
 def get_rmsd(
     positions: jnp.ndarray,       # (N_res, 24, 3)
@@ -347,8 +355,16 @@ def _masked_reference_diffs(
 def _masked_bias_grad(
     positions, bias_positions, mask, ca_mask, bias_mask, chain_id,
     noise_level, n_smooth, sigma, weight, bias_tmin, reference_residue_mask,
+    mode='repel',
 ):
-    """The existing repulsive update with coverage-aware fits and smoothing."""
+    """The existing repulsive update with coverage-aware fits and smoothing.
+
+    ``mode='attract'`` returns exactly the negated update; gates, fits,
+    smoothing and diagnostics are unchanged.
+    """
+    if mode not in ('repel', 'attract'):
+        raise ValueError(f'Unknown bias mode: {mode!r}.')
+    direction = 1.0 if mode == 'repel' else -1.0
     diffs, msd, normalizer, active = _masked_reference_diffs(
         positions, bias_positions, ca_mask, bias_mask, reference_residue_mask
     )
@@ -381,7 +397,8 @@ def _masked_bias_grad(
         scale[:, None, None] * smoothed, axis=0
     )
     return (
-        grad[:, None, :]
+        direction
+        * grad[:, None, :]
         * mask[..., None]
         * (noise_level > bias_tmin)
     )
