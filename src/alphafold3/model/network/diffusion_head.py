@@ -30,6 +30,8 @@ import jax.numpy as jnp
 from alphafold3.model import bias
 from alphafold3.model import ligand_metrics
 from alphafold3.model import pocket_bias
+from alphafold3.model import dual_guidance
+from alphafold3.model import adaptive_guidance
 
 # Carefully measured by averaging multimer training set.
 SIGMA_DATA = 16.0
@@ -330,6 +332,8 @@ def sample(
     pocket_falloff: float = 4.0,
     pocket_reference_weights: jnp.ndarray | None = None,
     bias_mode: str = 'repel',
+    dual_reference_sets: tuple | None = None,
+    adaptive_reference_bank: dict | None = None,
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -354,13 +358,20 @@ def sample(
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
   if bias_mode not in ('repel', 'attract'):
     raise ValueError(f'Unknown bias mode: {bias_mode!r}.')
-  if (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
+  dual_enabled = dual_reference_sets is not None
+  adaptive_enabled = adaptive_reference_bank is not None
+  if adaptive_enabled and (dual_enabled or repulsion_metric != 'bisymrmsd'
+                           or bias_mode != 'repel'):
+    raise ValueError('Adaptive guidance requires BiSyRMSD, no dual sets, and'
+                     ' no fixed attraction mode.')
+  if not dual_enabled and not adaptive_enabled and (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
       reference_atom_mask is None or ligand_metric_context is None
   ):
     raise ValueError('Ligand repulsion requires atom masks and metric context.')
-  if pocket_bias_enabled and pocket_reference_weights is None:
+  if not dual_enabled and not adaptive_enabled and pocket_bias_enabled and pocket_reference_weights is None:
     raise ValueError('Pocket guidance requires cached reference weights.')
-  track_reasons = repulsion_metric != 'ca_rmsd' or pocket_bias_enabled
+  track_reasons = not dual_enabled and not adaptive_enabled and (
+      repulsion_metric != 'ca_rmsd' or pocket_bias_enabled)
   mask = batch.predicted_structure_info.atom_mask
   # AF3_ReD
   atom_name_chars = batch.ref_structure.atom_name_chars
@@ -392,7 +403,27 @@ def sample(
     grad = (positions_noisy - positions_denoised) / t_hat
 
     # AF3_ReD
-    if pocket_bias_enabled:
+    if adaptive_enabled:
+      attract_grad, repel_grad, adaptive_info = adaptive_guidance.gradients(
+          positions_noisy, adaptive_reference_bank,
+          noise_level=noise_level, bias_tmin=bias_tmin,
+          sigma=bias_sigma, weight=bias_weight,
+          pocket_enabled=pocket_bias_enabled, source=pocket_source,
+          radius=pocket_radius, falloff=pocket_falloff,
+          softness=repulsion_lddt_softness)
+      base_grad = grad
+      net_grad = attract_grad + repel_grad
+    elif dual_enabled:
+      attract_grad, repel_grad, dual_reasons = dual_guidance.gradients(
+          positions_noisy, dual_reference_sets, metric=repulsion_metric,
+          noise_level=noise_level, bias_tmin=bias_tmin, mask=mask,
+          ca_mask=ca_mask, chain_id=chain_id, n_smooth=n_smooth,
+          pocket_enabled=pocket_bias_enabled, source=pocket_source,
+          radius=pocket_radius, falloff=pocket_falloff,
+          softness=repulsion_lddt_softness)
+      base_grad = grad
+      net_grad = attract_grad + repel_grad
+    elif pocket_bias_enabled:
       pocket_grad, _, reasons = pocket_bias.energy_and_grad(
           positions_noisy, bias_positions, reference_atom_mask, bias_mask,
           ligand_metric_context, repulsion_metric, noise_level,
@@ -433,7 +464,15 @@ def sample(
       )
 
     d_t = noise_level - t_hat
-    positions_out = positions_noisy + config.step_scale * d_t * grad
+    if dual_enabled or adaptive_enabled:
+      scale = config.step_scale * d_t
+      positions_out, realized_delta = dual_guidance.integrate_step(
+          positions_noisy, base_grad, net_grad, scale)
+      dual_stats, cancellation = dual_guidance.step_diagnostics(
+          scale * attract_grad, scale * repel_grad, scale * net_grad,
+          realized_delta, mask)
+    else:
+      positions_out = positions_noisy + config.step_scale * d_t * grad
 
     # AF3_ReD
     rmsd = bias.get_rmsd(
@@ -460,6 +499,10 @@ def sample(
     next_carry = (key, positions_out, noise_level, next_bias_mask)
     if track_reasons:
       next_carry += (reason_counts,)
+    if adaptive_enabled:
+      return next_carry, (dual_stats, adaptive_info)
+    if dual_enabled:
+      return next_carry, (dual_stats, cancellation, dual_reasons)
     return next_carry, positions_out
 
   num_samples = config.num_samples
@@ -485,7 +528,8 @@ def sample(
   apply_denoising_step = hk.vmap(
       apply_denoising_step, in_axes=(0, None), split_rng=(not hk.running_init())
   )
-  result, _ = hk.scan(apply_denoising_step, init, noise_levels[1:], unroll=4)
+  result, scan_output = hk.scan(
+      apply_denoising_step, init, noise_levels[1:], unroll=4)
   # AF3_ReD
   #_, positions_out, _ = result
   if not track_reasons:
@@ -500,4 +544,17 @@ def sample(
   output = {'atom_positions': positions_out, 'mask': final_dense_atom_mask, 'bias_mask': next_bias_mask}
   if track_reasons:
     output['repulsion_reason_counts'] = reason_counts
+  if adaptive_enabled:
+    stats_trace, info_trace = scan_output
+    output['adaptive_bias_diagnostics'] = dual_guidance.summarize(stats_trace)
+    output['adaptive_history_diagnostics'] = jax.tree.map(
+        lambda counts: jnp.sum(counts, axis=0), info_trace)
+  if dual_enabled:
+    stats_trace, cancellation_trace, reasons_trace = scan_output
+    output['dual_bias_diagnostics'] = dual_guidance.summarize(stats_trace)
+    output['dual_bias_mean_cancellation_fraction'] = jnp.mean(
+        cancellation_trace, axis=0)
+    output['repulsion_reason_counts_by_role'] = {
+        role: jnp.sum(counts, axis=0)
+        for role, counts in reasons_trace.items()}
   return output

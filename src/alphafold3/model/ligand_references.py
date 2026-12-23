@@ -10,8 +10,9 @@ all element/connectivity isomorphisms.  Bond orders and stereochemistry are
 ignored for symmetry, as in OpenStructure.  Protein atom names are fixed.
 
 Only whole, single-component, noncovalent ligands with at least two heavy atoms
-are supported.  Missing/ambiguous chemistry is a recorded skip, not a guessed
-pose, distance-inferred bond graph, substructure match or fallback metric.
+are supported. The v7 reference-only connectivity fallback can use CIF SMILES
+or distance perception if CCD connectivity is absent. Unresolved or ambiguous
+chemistry is a recorded skip, not a guessed pose, substructure or fallback metric.
 """
 from __future__ import annotations
 

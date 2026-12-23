@@ -7,6 +7,29 @@ AF3-ReD is a derivative work of AF3, which is distributed under the Creative Com
 
 ## Usage
 
+### Adaptive local-history guidance (v9)
+
+Use `--adaptive_history=true --repulsion_metric=bisymrmsd` to start with
+generated-history repulsion, then switch each sample between repel, neutral,
+and attract during denoising using a bounded frozen snapshot's local diversity.
+Both `--pocket_bias=false` and `true` are supported. Bank RMSDs use bounded
+parallel batches (`--adaptive_history_pair_batch_size=8`, or 1 for serial).
+The existing Gaussian is unchanged, and no extra prediction trajectories are
+generated. See [usage, defaults and limitations](USAGE.md). This is separate
+from fixed dual-reference mode below; CPU software validation is not evidence
+of improved docking accuracy or guaranteed exploration.
+
+### Independent attraction and repulsion references (v8)
+
+Supply `--attract_references=attract.json` and/or
+`--repel_references=repel.json` for separately weighted fixed guidance in the
+same run. New mode defaults to per-set mean normalization and disables
+generated history. It rejects conflicting explicit legacy direction/strength
+flags. All three metrics work with or without pocket guidance.
+See [current usage and diagnostics](USAGE.md) and
+[current CPU validation](VALIDATION.md). CPU software tests do not establish
+improved docking accuracy or trained-model/GPU compatibility.
+
 ### Selectable repulsion metric (v3)
 
 Add `--repulsion_metric=bisymrmsd` (alias `biSymRMSD`) or
