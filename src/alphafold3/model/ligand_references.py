@@ -27,6 +27,7 @@ import numpy as np
 from rdkit import Chem
 
 from alphafold3.model import external_references as er
+from alphafold3.model import history_admission as ha
 from alphafold3.model import ligand_metrics as lm
 
 
@@ -551,12 +552,18 @@ class LigandRepulsionBank:
   _fixed_reasons: list[str | None]
   _next_seed: int = 0
   _scorer: object = None
+  history_admission_metric: str = 'ca_rmsd'
+  history_admission_restrict: bool = True
+  history_admission_cutoff: float = .5
+  _history_admission_scorer: object = None
 
   @classmethod
   def create(cls, example, *, fold_input, ccd, metric, num_seeds, num_samples,
              fit_mask, manifest_path=None, from_templates=False,
              allow_template_sequence_mismatch=False, history_enabled=True,
-             ligand_chain=None, max_symmetries=4096, softness=.1):
+             ligand_chain=None, max_symmetries=4096, softness=.1,
+             history_admission_metric='ca_rmsd',
+             history_admission_restrict=True, history_admission_cutoff=.5):
     metric = canonical_metric(metric)
     if metric == 'ca_rmsd':
       raise ValueError('Use the legacy bank for ca_rmsd.')
@@ -601,6 +608,8 @@ class LigandRepulsionBank:
                             axis=-1),
         _target_mask=mask.copy(), _fixed_reasons=[None] * len(entries),
     )
+    ha.configure(bank, history_admission_metric, history_admission_restrict,
+                 history_admission_cutoff)
     if capacity > len(entries):
       bank.history_anchor_mask[len(entries):len(entries)+num_samples] = True
     if query_reason:
@@ -727,10 +736,13 @@ class LigandRepulsionBank:
       slot = self.external_count + index * self.num_samples + sample_index
       self.names[slot] = f'history:seed-{seed if seed is not None else index}:sample-{sample_index}'
       reason = None
+      admission_details = ha.record_base(self)
       if not ca_usable:
         reason = 'insufficient_confident_history_CA_residues'
-      elif index > 0 and not admission[sample_index]:
-        reason = 'CA_history_admission_restriction'
+      elif (self.history_admission_metric == 'ca_rmsd' and index > 0
+            and self.history_admission_restrict and not admission[sample_index]):
+        _, reason, admission_details = ha.decide(
+            self, sample, seed_index=index, legacy_admitted=False)
       elif not np.isfinite(sample[self._target_mask]).all():
         reason = 'nonfinite_history_coordinates'
       else:
@@ -741,6 +753,10 @@ class LigandRepulsionBank:
         except (ValueError, RuntimeError) as exc:
           reason = f'scoring failed: {exc}'
       if reason is None:
+        _, reason, admission_details = ha.decide(
+            self, sample, seed_index=index,
+            legacy_admitted=bool(admission[sample_index]))
+      if reason is None:
         self.positions[slot] = np.where(np.isfinite(sample), sample, 0)
         self.atom_mask[slot] = observed & np.all(np.isfinite(sample), axis=-1)
         self.residue_mask[slot] = history_residues
@@ -748,4 +764,5 @@ class LigandRepulsionBank:
       self.diagnostics.append(dict(
           event='history_admission', seed=int(seed if seed is not None else index),
           sample=sample_index, reference=self.names[slot], metric=self.metric,
-          status='admitted' if reason is None else 'skipped', reason=reason))
+          status='admitted' if reason is None else 'skipped', reason=reason,
+          **admission_details))

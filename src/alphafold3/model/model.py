@@ -271,7 +271,6 @@ class Model(hk.Module):
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
       pocket_reference_weights: jnp.ndarray | None = None,
       dual_reference_sets: tuple | None = None,
-      adaptive_reference_bank: dict | None = None,
   ) -> dict[str, jnp.ndarray]:
     denoising_step = functools.partial(
         self.diffusion_module,
@@ -306,8 +305,6 @@ class Model(hk.Module):
       )
     if dual_reference_sets is not None:
       ligand_kwargs['dual_reference_sets'] = dual_reference_sets
-    if adaptive_reference_bank is not None:
-      ligand_kwargs['adaptive_reference_bank'] = adaptive_reference_bank
     sample = diffusion_head.sample(
         denoising_step=denoising_step,
         batch=batch,
@@ -344,7 +341,6 @@ class Model(hk.Module):
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
       pocket_reference_weights: jnp.ndarray | None = None,
       dual_reference_sets: tuple | None = None,
-      adaptive_reference_bank: dict | None = None,
   ) -> ModelResult:
     if key is None:
       key = hk.next_rng_key()
@@ -409,8 +405,6 @@ class Model(hk.Module):
         ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
     if dual_reference_sets is not None:
       ligand_kwargs['dual_reference_sets'] = dual_reference_sets
-    if adaptive_reference_bank is not None:
-      ligand_kwargs['adaptive_reference_bank'] = adaptive_reference_bank
     samples = self._sample_diffusion(
         batch,
         embeddings,

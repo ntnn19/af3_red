@@ -31,7 +31,6 @@ from alphafold3.model import bias
 from alphafold3.model import ligand_metrics
 from alphafold3.model import pocket_bias
 from alphafold3.model import dual_guidance
-from alphafold3.model import adaptive_guidance
 
 # Carefully measured by averaging multimer training set.
 SIGMA_DATA = 16.0
@@ -333,7 +332,6 @@ def sample(
     pocket_reference_weights: jnp.ndarray | None = None,
     bias_mode: str = 'repel',
     dual_reference_sets: tuple | None = None,
-    adaptive_reference_bank: dict | None = None,
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -359,18 +357,13 @@ def sample(
   if bias_mode not in ('repel', 'attract'):
     raise ValueError(f'Unknown bias mode: {bias_mode!r}.')
   dual_enabled = dual_reference_sets is not None
-  adaptive_enabled = adaptive_reference_bank is not None
-  if adaptive_enabled and (dual_enabled or repulsion_metric != 'bisymrmsd'
-                           or bias_mode != 'repel'):
-    raise ValueError('Adaptive guidance requires BiSyRMSD, no dual sets, and'
-                     ' no fixed attraction mode.')
-  if not dual_enabled and not adaptive_enabled and (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
+  if not dual_enabled and (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
       reference_atom_mask is None or ligand_metric_context is None
   ):
     raise ValueError('Ligand repulsion requires atom masks and metric context.')
-  if not dual_enabled and not adaptive_enabled and pocket_bias_enabled and pocket_reference_weights is None:
+  if not dual_enabled and pocket_bias_enabled and pocket_reference_weights is None:
     raise ValueError('Pocket guidance requires cached reference weights.')
-  track_reasons = not dual_enabled and not adaptive_enabled and (
+  track_reasons = not dual_enabled and (
       repulsion_metric != 'ca_rmsd' or pocket_bias_enabled)
   mask = batch.predicted_structure_info.atom_mask
   # AF3_ReD
@@ -403,17 +396,7 @@ def sample(
     grad = (positions_noisy - positions_denoised) / t_hat
 
     # AF3_ReD
-    if adaptive_enabled:
-      attract_grad, repel_grad, adaptive_info = adaptive_guidance.gradients(
-          positions_noisy, adaptive_reference_bank,
-          noise_level=noise_level, bias_tmin=bias_tmin,
-          sigma=bias_sigma, weight=bias_weight,
-          pocket_enabled=pocket_bias_enabled, source=pocket_source,
-          radius=pocket_radius, falloff=pocket_falloff,
-          softness=repulsion_lddt_softness)
-      base_grad = grad
-      net_grad = attract_grad + repel_grad
-    elif dual_enabled:
+    if dual_enabled:
       attract_grad, repel_grad, dual_reasons = dual_guidance.gradients(
           positions_noisy, dual_reference_sets, metric=repulsion_metric,
           noise_level=noise_level, bias_tmin=bias_tmin, mask=mask,
@@ -464,7 +447,7 @@ def sample(
       )
 
     d_t = noise_level - t_hat
-    if dual_enabled or adaptive_enabled:
+    if dual_enabled:
       scale = config.step_scale * d_t
       positions_out, realized_delta = dual_guidance.integrate_step(
           positions_noisy, base_grad, net_grad, scale)
@@ -499,8 +482,6 @@ def sample(
     next_carry = (key, positions_out, noise_level, next_bias_mask)
     if track_reasons:
       next_carry += (reason_counts,)
-    if adaptive_enabled:
-      return next_carry, (dual_stats, adaptive_info)
     if dual_enabled:
       return next_carry, (dual_stats, cancellation, dual_reasons)
     return next_carry, positions_out
@@ -544,11 +525,6 @@ def sample(
   output = {'atom_positions': positions_out, 'mask': final_dense_atom_mask, 'bias_mask': next_bias_mask}
   if track_reasons:
     output['repulsion_reason_counts'] = reason_counts
-  if adaptive_enabled:
-    stats_trace, info_trace = scan_output
-    output['adaptive_bias_diagnostics'] = dual_guidance.summarize(stats_trace)
-    output['adaptive_history_diagnostics'] = jax.tree.map(
-        lambda counts: jnp.sum(counts, axis=0), info_trace)
   if dual_enabled:
     stats_trace, cancellation_trace, reasons_trace = scan_output
     output['dual_bias_diagnostics'] = dual_guidance.summarize(stats_trace)

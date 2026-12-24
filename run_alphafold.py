@@ -63,9 +63,7 @@ from alphafold3.model import repulsion_bank
 from alphafold3.model import pocket_references
 from alphafold3.model import dual_options
 from alphafold3.model import dual_references
-from alphafold3.model import adaptive_options
-from alphafold3.model import adaptive_history
-from alphafold3.model import adaptive_diagnostics
+from alphafold3.model import history_admission
 
 _HOME_DIR = pathlib.Path(os.environ.get('HOME'))
 _DEFAULT_MODEL_DIR = _HOME_DIR / 'models'
@@ -441,8 +439,16 @@ _BIAS_TMIN = flags.DEFINE_float(
 _BIAS_RESTRICT = flags.DEFINE_bool(
     'bias_restrict',
     True,
-    'Restrict admission of later generated history using C-alpha RMSD to'
+    'Restrict admission of later generated history using the selected metric to'
     ' first-seed history anchors; does not gate current-sample biasing forces.',
+)
+_HISTORY_ADMISSION_METRIC = flags.DEFINE_enum(
+    'history_admission_metric',
+    'auto',
+    ['auto', 'ca_rmsd', 'bisymrmsd'],
+    'Completed-model history admission metric. auto selects BiSyRMSD for'
+    ' BiSyRMSD guidance, otherwise legacy C-alpha admission. Explicit'
+    ' bisymrmsd requires BiSyRMSD guidance; ca_rmsd retains the old policy.',
 )
 _BIAS_MODE = flags.DEFINE_string(
     'bias_mode',
@@ -456,8 +462,10 @@ _BIAS_MODE = flags.DEFINE_string(
 _CUT_RMSD = flags.DEFINE_float(
     'cut_rmsd',
     0.5,
-    'C-alpha RMSD cutoff (Å) for later history admission relative to first-seed'
-    ' anchors. Only effective when --bias_restrict is True; not a force cutoff.',
+    'Strict RMSD cutoff (Å, selected history admission metric) relative to'
+    ' first-seed anchors. 0.25 means 0.25 Å BiSyRMSD in BiSyRMSD mode, not'
+    ' equivalent CA filtering. Only effective with --bias_restrict=true;'
+    ' not a force cutoff.',
     lower_bound=0.0,
 )
 _PLDDT_MIN = flags.DEFINE_float(
@@ -468,51 +476,12 @@ _PLDDT_MIN = flags.DEFINE_float(
 )
 
 
-_ADAPTIVE_HISTORY = flags.DEFINE_bool(
-    'adaptive_history', False,
-    'Switch per-sample history guidance between repel/neutral/attract using'
-    ' local directed BiSyRMSD diversity; no extra prediction trajectories.')
-_ADAPTIVE_HISTORY_WARMUP = flags.DEFINE_integer(
-    'adaptive_history_warmup', 10, 'Admitted earlier models before switching.')
-_ADAPTIVE_HISTORY_CAPACITY = flags.DEFINE_integer(
-    'adaptive_history_capacity', 100, 'Maximum active frozen history references.')
-_ADAPTIVE_HISTORY_REFRESH_SEEDS = flags.DEFINE_integer(
-    'adaptive_history_refresh_seeds', 1, 'Completed-seed snapshot refresh cadence.')
-_ADAPTIVE_HISTORY_NEIGHBORS = flags.DEFINE_integer(
-    'adaptive_history_neighbors', 5, 'Incoming neighbors for local median RMSD.')
-_ADAPTIVE_HISTORY_RADIUS_FLOOR = flags.DEFINE_float(
-    'adaptive_history_radius_floor', .5, 'Local radius floor in Angstroms.')
-_ADAPTIVE_HISTORY_NEAR_RATIO = flags.DEFINE_float(
-    'adaptive_history_near_ratio', .5, 'Repel at or below this local-radius ratio.')
-_ADAPTIVE_HISTORY_FAR_RATIO = flags.DEFINE_float(
-    'adaptive_history_far_ratio', 2., 'Attract at or above this local-radius ratio.')
-_ADAPTIVE_HISTORY_PAIR_BATCH_SIZE = flags.DEFINE_integer(
-    'adaptive_history_pair_batch_size', 8,
-    'Parallel ordered bank-RMSD batch size; 1 uses scalar serial scoring.')
-
-
 def _validate_repulsion_options() -> str:
   """Validate before featurisation/setup and return the canonical metric name.
 
   Reject nondefault ligand-only options with C-alpha rather than silently
   accepting options that cannot influence the selected metric.
   """
-  adaptive_options.validate_flags(dict(
-      adaptive_history=_ADAPTIVE_HISTORY,
-      adaptive_history_warmup=_ADAPTIVE_HISTORY_WARMUP,
-      adaptive_history_capacity=_ADAPTIVE_HISTORY_CAPACITY,
-      adaptive_history_refresh_seeds=_ADAPTIVE_HISTORY_REFRESH_SEEDS,
-      adaptive_history_neighbors=_ADAPTIVE_HISTORY_NEIGHBORS,
-      adaptive_history_radius_floor=_ADAPTIVE_HISTORY_RADIUS_FLOOR,
-      adaptive_history_near_ratio=_ADAPTIVE_HISTORY_NEAR_RATIO,
-      adaptive_history_far_ratio=_ADAPTIVE_HISTORY_FAR_RATIO,
-      adaptive_history_pair_batch_size=_ADAPTIVE_HISTORY_PAIR_BATCH_SIZE,
-      repulsion_metric=_REPULSION_METRIC, bias_history=_BIAS_HISTORY,
-      bias_mode=_BIAS_MODE, repulsion_references=_REPULSION_REFERENCES,
-      repulsion_from_templates=_REPULSION_FROM_TEMPLATES,
-      attract_references=_ATTRACT_REFERENCES, repel_references=_REPEL_REFERENCES,
-      bias_weight=_BIAS_WEIGHT, bias_sigma=_BIAS_SIGMA, bias_tmin=_BIAS_TMIN,
-  ))
   dual_enabled = dual_options.validate_flags(dict(
       attract_references=_ATTRACT_REFERENCES, repel_references=_REPEL_REFERENCES,
       attract_weight=_ATTRACT_WEIGHT, repel_weight=_REPEL_WEIGHT,
@@ -528,6 +497,8 @@ def _validate_repulsion_options() -> str:
     metric = 'bisymrmsd'
   if metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
     raise ValueError(f'Unknown --repulsion_metric: {metric!r}.')
+  history_admission.resolve_metric(_HISTORY_ADMISSION_METRIC.value, metric)
+  history_admission.validate_cutoff(_CUT_RMSD.value)
   if _BIAS_MODE.value not in ('repel', 'attract'):
     raise ValueError(f'Unknown --bias_mode: {_BIAS_MODE.value!r}.')
   if not dual_enabled and _BIAS_MODE.value == 'attract' and _BIAS_HISTORY.value:
@@ -672,7 +643,6 @@ class ModelRunner:
         bias_residue_mask=None, history_anchor_mask=None,
         reference_atom_mask=None, ligand_metric_context=None,
         pocket_reference_weights=None, dual_reference_sets=None,
-        adaptive_reference_bank=None,
     ):
       ligand_kwargs = {}
       if (self._model_config.repulsion_metric != 'ca_rmsd'
@@ -685,8 +655,6 @@ class ModelRunner:
         ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
       if dual_reference_sets is not None:
         ligand_kwargs['dual_reference_sets'] = dual_reference_sets
-      if adaptive_reference_bank is not None:
-        ligand_kwargs['adaptive_reference_bank'] = adaptive_reference_bank
       return model.Model(self._model_config)(
           batch, bias_positions=bias_positions, bias_mask=bias_mask,
           fit_mask=fit_mask, bias_residue_mask=bias_residue_mask,
@@ -711,7 +679,6 @@ class ModelRunner:
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
       pocket_reference_weights: jnp.ndarray | None = None,
       dual_reference_sets: tuple | None = None,
-      adaptive_reference_bank: dict | None = None,
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
     featurised_example = jax.device_put(
@@ -733,8 +700,6 @@ class ModelRunner:
       ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
     if dual_reference_sets is not None:
       ligand_kwargs['dual_reference_sets'] = dual_reference_sets
-    if adaptive_reference_bank is not None:
-      ligand_kwargs['adaptive_reference_bank'] = adaptive_reference_bank
     result = self._model(
         rng_key, featurised_example, bias_positions, bias_mask, fit_mask,
         bias_residue_mask, history_anchor_mask,
@@ -748,8 +713,6 @@ class ModelRunner:
     result = dict(result)
     if dual_reference_sets is not None:
       dual_options.print_updates(result)
-    if adaptive_reference_bank is not None:
-      adaptive_diagnostics.print_updates(result)
     identifier = self.model_params['__meta__']['__identifier__'].tobytes()
     result['__identifier__'] = identifier
     return result
@@ -814,6 +777,16 @@ def predict_structure(
         ' --repulsion_from_templates=true.'
     )
   metric = _validate_repulsion_options()
+  admission_metric = history_admission.resolve_metric(
+      _HISTORY_ADMISSION_METRIC.value, metric)
+  if _ATTRACT_REFERENCES.value is not None or _REPEL_REFERENCES.value is not None:
+    print('Generated-history admission disabled (dual fixed-reference mode).')
+  elif _BIAS_HISTORY.value:
+    print(f'Generated-history admission: metric={admission_metric};'
+          f' restrict={_BIAS_RESTRICT.value}; strict cutoff={_CUT_RMSD.value:g} Å;'
+          ' completed models to active first-seed anchors only, not a force gate.')
+  else:
+    print('Generated-history admission disabled (--bias_history=false).')
   print(f'Featurising data with {len(fold_input.rng_seeds)} seed(s)...')
   featurisation_start_time = time.time()
   ccd = chemical_components.cached_ccd(user_ccd=fold_input.user_ccd)
@@ -866,53 +839,7 @@ def predict_structure(
     rng_key = jax.random.PRNGKey(seed)
     repulsion_diagnostics = None
 
-    if _ADAPTIVE_HISTORY.value:
-      fit_mask = bias.create_fit_mask(
-          example, fit_all, fit_chain, bias.init_plddt_mask(example))
-      diagnostic_start = (
-          len(reference_bank.diagnostics) if reference_bank is not None else 0)
-      if reference_bank is None:
-        reference_bank = adaptive_history.AdaptiveHistoryBank.create(
-            example, fold_input=fold_input, ccd=ccd, metric=metric,
-            num_seeds=num_seeds, num_samples=num_samples, fit_mask=fit_mask,
-            options=adaptive_options.Options(
-                warmup=_ADAPTIVE_HISTORY_WARMUP.value,
-                capacity=_ADAPTIVE_HISTORY_CAPACITY.value,
-                refresh_seeds=_ADAPTIVE_HISTORY_REFRESH_SEEDS.value,
-                neighbors=_ADAPTIVE_HISTORY_NEIGHBORS.value,
-                radius_floor=_ADAPTIVE_HISTORY_RADIUS_FLOOR.value,
-                near_ratio=_ADAPTIVE_HISTORY_NEAR_RATIO.value,
-                far_ratio=_ADAPTIVE_HISTORY_FAR_RATIO.value,
-                pair_batch_size=_ADAPTIVE_HISTORY_PAIR_BATCH_SIZE.value),
-            pocket_enabled=_POCKET_BIAS.value,
-            ligand_chain=_REPULSION_LIGAND_CHAIN.value,
-            max_symmetries=_REPULSION_MAX_SYMMETRIES.value,
-            softness=_REPULSION_LDDT_SOFTNESS.value,
-            source=_POCKET_SOURCE.value, radius=_POCKET_RADIUS.value,
-            falloff=_POCKET_FALLOFF.value)
-        print('Adaptive history enabled: controller=standard directed BiSyRMSD;'
-              f' force={"pocket" if _POCKET_BIAS.value else "global"};'
-              f' parallel bank batch={_ADAPTIVE_HISTORY_PAIR_BATCH_SIZE.value}.')
-      reference_bank.validate_layout(example)
-      bank_state = reference_bank.state_diagnostic(seed, phase='before_sampling')
-      # Full history stays available ONLY for the unchanged first-seed CA
-      # admission restriction. Actual forces use the bounded frozen payload.
-      history = reference_bank.history
-      result = model_runner.run_inference(
-          example, rng_key, jnp.asarray(history.positions),
-          jnp.asarray(history.active), fit_mask,
-          bias_residue_mask=jnp.asarray(history.residue_mask),
-          history_anchor_mask=jnp.asarray(history.history_anchor_mask),
-          adaptive_reference_bank=reference_bank.payload())
-      updates = adaptive_diagnostics.update_records(
-          result, seed=seed, bank_state=bank_state)
-      if seed_index == 0:
-        plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
-      reference_bank.add_seed(result, plddt_mask, seed=seed)
-      repulsion_diagnostics = [
-          bank_state, *reference_bank.diagnostics[diagnostic_start:], *updates,
-          reference_bank.state_diagnostic(seed, phase='after_admission')]
-    elif dual_enabled:
+    if dual_enabled:
       fit_mask = bias.create_fit_mask(
           example, fit_all, fit_chain, bias.init_plddt_mask(example)
       )
@@ -975,6 +902,9 @@ def predict_structure(
             ligand_chain=_REPULSION_LIGAND_CHAIN.value,
             max_symmetries=_REPULSION_MAX_SYMMETRIES.value,
             softness=_REPULSION_LDDT_SOFTNESS.value,
+            history_admission_metric=_HISTORY_ADMISSION_METRIC.value,
+            history_admission_restrict=_BIAS_RESTRICT.value,
+            history_admission_cutoff=_CUT_RMSD.value,
             source=_POCKET_SOURCE.value, radius=_POCKET_RADIUS.value,
             falloff=_POCKET_FALLOFF.value,
         )
@@ -1022,6 +952,9 @@ def predict_structure(
             ligand_chain=_REPULSION_LIGAND_CHAIN.value,
             max_symmetries=_REPULSION_MAX_SYMMETRIES.value,
             softness=_REPULSION_LDDT_SOFTNESS.value,
+            history_admission_metric=_HISTORY_ADMISSION_METRIC.value,
+            history_admission_restrict=_BIAS_RESTRICT.value,
+            history_admission_cutoff=_CUT_RMSD.value,
         )
       reference_bank.validate_layout(example)
       result = model_runner.run_inference(

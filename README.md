@@ -7,17 +7,16 @@ AF3-ReD is a derivative work of AF3, which is distributed under the Creative Com
 
 ## Usage
 
-### Adaptive local-history guidance (v9)
+### BiSyRMSD first-seed history admission (v8 extension)
 
-Use `--adaptive_history=true --repulsion_metric=bisymrmsd` to start with
-generated-history repulsion, then switch each sample between repel, neutral,
-and attract during denoising using a bounded frozen snapshot's local diversity.
-Both `--pocket_bias=false` and `true` are supported. Bank RMSDs use bounded
-parallel batches (`--adaptive_history_pair_batch_size=8`, or 1 for serial).
-The existing Gaussian is unchanged, and no extra prediction trajectories are
-generated. See [usage, defaults and limitations](USAGE.md). This is separate
-from fixed dual-reference mode below; CPU software validation is not evidence
-of improved docking accuracy or guaranteed exploration.
+With `--repulsion_metric=bisymrmsd` (or `biSymRMSD`), default
+`--history_admission_metric=auto` now selects standard directed BiSyRMSD
+containment for completed models entering future history. A valid comparison
+to an active first-seed anchor must be strictly below `--cut_rmsd` in Å.
+Use `--history_admission_metric=ca_rmsd` to retain legacy admission.
+This changes neither current-sample force kernels nor saved-model selection;
+it introduces no adaptive controller. Both global and all pocket sources are
+supported. See [exact semantics and launch flags](USAGE.md).
 
 ### Independent attraction and repulsion references (v8)
 

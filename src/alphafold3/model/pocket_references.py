@@ -2,8 +2,9 @@
 
 Manifest protein/whole-ligand correspondence is delegated to ligand_references.
 Only noisy-region CA guidance permits apo fixed references. All modes still
-require a chemically supported, unambiguous whole *query* ligand. Biological
-diagnostic validity never gates admission to the broader-scaffold guidance bank.
+require a chemically supported, unambiguous whole *query* ligand. Completed
+history may additionally require standard BiSyRMSD containment; that score is
+distinct from the pocket potential's scaffold-aligned internal distance.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from alphafold3.model import history_admission as ha
 from alphafold3.model import ligand_metrics as lm
 from alphafold3.model import ligand_references as lr
 from alphafold3.model import pocket_bias as pb
@@ -63,8 +65,9 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
 
   Arrays match LigandRepulsionBank, with additional float32 weights [K,T].
   Call diagnose_seed BEFORE add_seed, exactly once per completed seed. The
-  first completed seed remains the CA history anchor; subsequent admission
-  honors diffusion_samples.bias_mask. No prediction conditioning is modified.
+  first-seed anchors are frozen. CA-compatible admission uses the sampler flag;
+  BiSyRMSD admission scores completed models without that CA restriction.
+  No prediction conditioning or current-sample force is modified.
   Without a manifest, history may bootstrap an initially inactive bank; pocket
   source remains independent of where the repulsion conformations came from.
   """
@@ -83,7 +86,9 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
              fit_mask, manifest_path=None, from_templates=False,
              allow_template_sequence_mismatch=False, history_enabled=True,
              ligand_chain=None, max_symmetries=4096, softness=.1,
-             source='reference', radius=6., falloff=4.):
+             source='reference', radius=6., falloff=4.,
+             history_admission_metric='ca_rmsd',
+             history_admission_restrict=True, history_admission_cutoff=.5):
     metric = lr.canonical_metric(metric)
     if source not in ('reference', 'noisy', 'combined'):
       raise ValueError('source must be reference, noisy, or combined.')
@@ -151,6 +156,8 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
         _metadata=[{} for _ in range(capacity)],
         _manifest_supplied=manifest_path is not None,
         _templates_enabled=bool(from_templates))
+    ha.configure(bank, history_admission_metric, history_admission_restrict,
+                 history_admission_cutoff)
     if capacity > len(entries):
       bank.history_anchor_mask[len(entries):len(entries)+num_samples] = True
     require_ligand = not (source == 'noisy' and metric == 'ca_rmsd')
@@ -429,10 +436,13 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
           radius=self.radius, falloff=self.falloff,
           guidance_name=_GUIDANCE_NAMES[self.metric], **self._metadata[slot])
       reason = None
+      admission_details = ha.record_base(self)
       if not ca_usable:
         reason = 'insufficient_confident_history_CA_residues'
-      elif index > 0 and not admission[sample_index]:
-        reason = 'CA_history_admission_restriction'
+      elif (self.history_admission_metric == 'ca_rmsd' and index > 0
+            and self.history_admission_restrict and not admission[sample_index]):
+        _, reason, admission_details = ha.decide(
+            self, sample, seed_index=index, legacy_admitted=False)
       elif not np.isfinite(sample[self._target_mask]).all():
         reason = 'nonfinite_history_coordinates'
       else:
@@ -443,6 +453,10 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
         except (ValueError, RuntimeError) as exc:
           reason = str(exc)
       if reason is None:
+        _, reason, admission_details = ha.decide(
+            self, sample, seed_index=index,
+            legacy_admitted=bool(admission[sample_index]))
+      if reason is None:
         self.positions[slot] = clean
         self.atom_mask[slot] = observed
         self.residue_mask[slot] = history_residues
@@ -452,5 +466,6 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
             cached_weights=self._weight_summary(weights),
             protein_coverage=self._coverage(observed),
             admission_guidance=_score_record(evaluated))
-      record.update(status='admitted' if reason is None else 'skipped', reason=reason)
+      record.update(status='admitted' if reason is None else 'skipped',
+                    reason=reason, **admission_details)
       self.diagnostics.append(record)
