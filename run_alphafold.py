@@ -20,6 +20,7 @@ https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 """
 
 from collections.abc import Callable, Sequence
+import copy
 import csv
 import dataclasses
 import datetime
@@ -64,10 +65,30 @@ from alphafold3.model import pocket_references
 from alphafold3.model import dual_options
 from alphafold3.model import dual_references
 from alphafold3.model import history_admission
+from alphafold3.model import clustering_features
+from alphafold3.model import exploration_options
+from alphafold3.model import pose_clustering
 
 _HOME_DIR = pathlib.Path(os.environ.get('HOME'))
 _DEFAULT_MODEL_DIR = _HOME_DIR / 'models'
 _DEFAULT_DB_DIR = _HOME_DIR / 'public_databases'
+
+_CLUSTER_MODELS = flags.DEFINE_bool(
+    'cluster_models', False, 'Cluster sample-specific confidence-head pose features in memory.')
+_CLUSTER_K = flags.DEFINE_integer(
+    'cluster_k', None, 'Explicit number of ligand-pose clusters; required with --cluster_models.')
+_CLUSTER_LIGAND_CHAIN = flags.DEFINE_string(
+    'cluster_ligand_chain', None, 'Query ligand chain to cluster; required if ambiguous.')
+_CLUSTER_POCKET_RADIUS = flags.DEFINE_float(
+    'cluster_pocket_radius', 6., 'Clustering-only pocket radius (Å); independent of bias forces.')
+_CLUSTER_POCKET_FALLOFF = flags.DEFINE_float(
+    'cluster_pocket_falloff', 4., 'Clustering-only Gaussian pocket falloff (Å).')
+_CLUSTER_MEMORY_MB = flags.DEFINE_integer(
+    'cluster_memory_mb', 256, 'Maximum estimated clustering array workspace (MiB).')
+_SWEEP_BIAS_WEIGHTS = flags.DEFINE_list(
+    'sweep_bias_weights', None, 'Explicit comma-separated single-bank bias weights; opt-in sweep.')
+_SWEEP_BIAS_SIGMAS = flags.DEFINE_list(
+    'sweep_bias_sigmas', None, 'Explicit comma-separated single-bank Gaussian sigmas (Å).')
 
 
 # Input and output paths.
@@ -551,6 +572,24 @@ def _validate_repulsion_options() -> str:
   return metric
 
 
+def _validate_exploration_options(metric):
+  """Reject unsupported/ambiguous exploration declarations before model setup."""
+  return exploration_options.parse_options(
+      cluster_models=_CLUSTER_MODELS.value, cluster_k=_CLUSTER_K.value,
+      sweep_bias_weights=_SWEEP_BIAS_WEIGHTS.value,
+      sweep_bias_sigmas=_SWEEP_BIAS_SIGMAS.value,
+      cluster_ligand_chain=_CLUSTER_LIGAND_CHAIN.value,
+      cluster_pocket_radius=_CLUSTER_POCKET_RADIUS.value,
+      cluster_pocket_falloff=_CLUSTER_POCKET_FALLOFF.value,
+      cluster_memory_mb=_CLUSTER_MEMORY_MB.value,
+      base_weight=_BIAS_WEIGHT.value, base_sigma=_BIAS_SIGMA.value,
+      metric=metric,
+      dual_enabled=(_ATTRACT_REFERENCES.value is not None
+                    or _REPEL_REFERENCES.value is not None),
+      save_embeddings=_SAVE_EMBEDDINGS.value,
+      run_inference=_RUN_INFERENCE.value)
+
+
 def make_model_config(
     *,
     flash_attention_implementation: attention.Implementation = 'triton',
@@ -570,6 +609,7 @@ def make_model_config(
     pocket_radius: float = 6.0,
     pocket_falloff: float = 4.0,
     bias_mode: str = 'repel',
+    return_cluster_features: bool = False,
 ) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
   if repulsion_metric == 'biSymRMSD':
@@ -599,6 +639,7 @@ def make_model_config(
   config.cut_rmsd = cut_rmsd
   config.num_recycles = num_recycles
   config.return_embeddings = return_embeddings
+  config.return_cluster_features = return_cluster_features
   config.repulsion_metric = repulsion_metric
   config.repulsion_lddt_softness = repulsion_lddt_softness
   config.pocket_bias_enabled = pocket_bias_enabled
@@ -627,6 +668,14 @@ class ModelRunner:
     """Loads model parameters from the model directory."""
     return params.get_model_haiku_params(model_dir=self._model_dir)
 
+  def with_bias(self, weight, sigma):
+    """Separate static guidance config/JIT, shared immutable parameter object."""
+    config = copy.deepcopy(self._model_config)
+    config.bias_weight, config.bias_sigma = weight, sigma
+    runner = type(self)(config=config, device=self._device, model_dir=self._model_dir)
+    runner.__dict__['model_params'] = self.model_params
+    return runner
+
   @functools.cached_property
   def _model(
       self,
@@ -643,6 +692,7 @@ class ModelRunner:
         bias_residue_mask=None, history_anchor_mask=None,
         reference_atom_mask=None, ligand_metric_context=None,
         pocket_reference_weights=None, dual_reference_sets=None,
+        pose_cluster_context=None,
     ):
       ligand_kwargs = {}
       if (self._model_config.repulsion_metric != 'ca_rmsd'
@@ -655,6 +705,8 @@ class ModelRunner:
         ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
       if dual_reference_sets is not None:
         ligand_kwargs['dual_reference_sets'] = dual_reference_sets
+      if getattr(self._model_config, 'return_cluster_features', False):
+        ligand_kwargs['pose_cluster_context'] = pose_cluster_context
       return model.Model(self._model_config)(
           batch, bias_positions=bias_positions, bias_mask=bias_mask,
           fit_mask=fit_mask, bias_residue_mask=bias_residue_mask,
@@ -679,6 +731,7 @@ class ModelRunner:
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
       pocket_reference_weights: jnp.ndarray | None = None,
       dual_reference_sets: tuple | None = None,
+      pose_cluster_context: dict | None = None,
   ) -> model.ModelResult:
     """Computes a forward pass of the model on a featurised example."""
     featurised_example = jax.device_put(
@@ -700,6 +753,8 @@ class ModelRunner:
       ligand_kwargs['pocket_reference_weights'] = pocket_reference_weights
     if dual_reference_sets is not None:
       ligand_kwargs['dual_reference_sets'] = dual_reference_sets
+    if pose_cluster_context is not None:
+      ligand_kwargs['pose_cluster_context'] = pose_cluster_context
     result = self._model(
         rng_key, featurised_example, bias_positions, bias_mask, fit_mask,
         bias_residue_mask, history_anchor_mask,
@@ -758,6 +813,9 @@ class ResultsForSeed:
   full_fold_input: folding_input.Input
   embeddings: dict[str, np.ndarray] | None = None
   repulsion_diagnostics: list[dict[str, object]] | None = None
+  pose_cluster_features: dict[str, np.ndarray] | None = None
+  pose_cluster_ligand_chain: str | None = None
+  pose_cluster_layout: str | None = None
 
 def predict_structure(
     fold_input: folding_input.Input,
@@ -765,6 +823,8 @@ def predict_structure(
     buckets: Sequence[int] | None = None,
     ref_max_modified_date: datetime.date | None = None,
     conformer_max_iterations: int | None = None,
+    pose_cluster_options: dict | None = None,
+    featurised_examples: Sequence | None = None,
 ) -> Sequence[ResultsForSeed]:
   """Runs the full inference pipeline to predict structures for each seed."""
 
@@ -791,15 +851,18 @@ def predict_structure(
   featurisation_start_time = time.time()
   ccd = chemical_components.cached_ccd(user_ccd=fold_input.user_ccd)
   max_msa = _MAX_MSA.value
-  featurised_examples = featurisation.featurise_input(
-      fold_input=fold_input,
-      buckets=buckets,
-      ccd=ccd,
-      verbose=True,
-      ref_max_modified_date=ref_max_modified_date,
-      conformer_max_iterations=conformer_max_iterations,
-      max_msa=max_msa,
-  )
+  if featurised_examples is None:
+    featurised_examples = featurisation.featurise_input(
+        fold_input=fold_input,
+        buckets=buckets,
+        ccd=ccd,
+        verbose=True,
+        ref_max_modified_date=ref_max_modified_date,
+        conformer_max_iterations=conformer_max_iterations,
+        max_msa=max_msa,
+    )
+  if len(featurised_examples) != len(fold_input.rng_seeds):
+    raise ValueError('Prepared features must match the requested seed count.')
   print(
       f'Featurising data with {len(fold_input.rng_seeds)} seed(s) took'
       f' {time.time() - featurisation_start_time:.2f} seconds.'
@@ -830,6 +893,7 @@ def predict_structure(
       or not _BIAS_HISTORY.value
   )
   reference_bank = None
+  cluster_layout = None
 
   for seed_index, (seed, example) in enumerate(
       zip(fold_input.rng_seeds, featurised_examples, strict=True)
@@ -838,6 +902,18 @@ def predict_structure(
     inference_start_time = time.time()
     rng_key = jax.random.PRNGKey(seed)
     repulsion_diagnostics = None
+    cluster_kwargs = {}
+    cluster_chain = None
+    if pose_cluster_options is not None:
+      signature = clustering_features.layout_signature(example)
+      if cluster_layout is not None and signature != cluster_layout:
+        raise ValueError('Clustering atom layout changed between seeds.')
+      cluster_layout = signature
+      context = clustering_features.make_context(
+          example, fold_input, **pose_cluster_options)
+      cluster_chain = str(example['token_atoms_layout'].item().chain_id.flat[
+          int(context['ligand_atom_indices'][0])])
+      cluster_kwargs['pose_cluster_context'] = context
 
     if dual_enabled:
       fit_mask = bias.create_fit_mask(
@@ -876,6 +952,7 @@ def predict_structure(
                     dtype=jnp.float32),
           jnp.zeros((0,), dtype=jnp.bool_), fit_mask,
           dual_reference_sets=reference_bank.payload(),
+          **cluster_kwargs,
       )
       repulsion_diagnostics = [
           bank_state, *reference_bank.diagnostics[diagnostic_start:],
@@ -920,6 +997,7 @@ def predict_structure(
           reference_atom_mask=jnp.asarray(reference_bank.atom_mask),
           ligand_metric_context=reference_bank.context,
           pocket_reference_weights=jnp.asarray(reference_bank.reference_weights),
+          **cluster_kwargs,
       )
       scores = reference_bank.diagnose_seed(result, seed)
       if seed_index == 0:
@@ -964,6 +1042,7 @@ def predict_structure(
           history_anchor_mask=jnp.asarray(reference_bank.history_anchor_mask),
           reference_atom_mask=jnp.asarray(reference_bank.atom_mask),
           ligand_metric_context=reference_bank.context,
+          **cluster_kwargs,
       )
       # Score against the pre-admission bank: never compare a sample to itself.
       scores = reference_bank.diagnose_seed(result, seed)
@@ -1013,6 +1092,7 @@ def predict_structure(
           jnp.asarray(reference_bank.active), fit_mask,
           bias_residue_mask=jnp.asarray(reference_bank.residue_mask),
           history_anchor_mask=jnp.asarray(reference_bank.history_anchor_mask),
+          **cluster_kwargs,
       )
       if seed_index == 0:
         plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
@@ -1028,7 +1108,8 @@ def predict_structure(
           example, fit_all, fit_chain, plddt_mask
       )
       result = model_runner.run_inference(
-          example, rng_key, bias_positions, bias_mask, fit_mask
+          example, rng_key, bias_positions, bias_mask, fit_mask,
+          **cluster_kwargs,
       )
       if not bias_positions_list:
         plddt_mask = bias.create_plddt_mask(
@@ -1056,6 +1137,21 @@ def predict_structure(
         f'Extracting {len(inference_results)} inference samples with'
         f' seed {seed} took {time.time() - extract_structures:.2f} seconds.'
     )
+    compact_features = None
+    if pose_cluster_options is not None:
+      keys = ('pose_cluster_features', 'pose_cluster_valid', 'pose_cluster_reason')
+      if any(key not in result for key in keys):
+        raise RuntimeError('Model did not return requested confidence-head pose features.')
+      compact_features = {key: np.asarray(result[key]) for key in keys}
+      vectors = compact_features['pose_cluster_features']
+      valid = compact_features['pose_cluster_valid']
+      reasons = compact_features['pose_cluster_reason']
+      if (vectors.ndim != 2 or vectors.shape[0] != num_samples or not vectors.shape[1]
+          or vectors.dtype.kind not in 'fiu'
+          or valid.shape != (num_samples,) or valid.dtype.kind != 'b'
+          or reasons.shape != (num_samples,) or reasons.dtype.kind not in 'iu'
+          or np.any(reasons < 0) or np.any(valid & (reasons != 0))):
+        raise ValueError('Malformed sample-specific pose feature output.')
 
     all_inference_results.append(
         ResultsForSeed(
@@ -1064,6 +1160,9 @@ def predict_structure(
             full_fold_input=fold_input,
             embeddings=embeddings,
             repulsion_diagnostics=repulsion_diagnostics,
+            pose_cluster_features=compact_features,
+            pose_cluster_ligand_chain=cluster_chain,
+            pose_cluster_layout=cluster_layout,
         )
     )
   print(
@@ -1177,6 +1276,7 @@ def process_fold_input(
     ref_max_modified_date: datetime.date | None = None,
     conformer_max_iterations: int | None = None,
     force_output_dir: bool = False,
+    exploration: exploration_options.Options | None = None,
 ) -> folding_input.Input:
   ...
 
@@ -1191,7 +1291,8 @@ def process_fold_input(
     ref_max_modified_date: datetime.date | None = None,
     conformer_max_iterations: int | None = None,
     force_output_dir: bool = False,
-) -> Sequence[ResultsForSeed]:
+    exploration: exploration_options.Options | None = None,
+) -> Sequence[ResultsForSeed] | dict:
   ...
 
 
@@ -1204,7 +1305,8 @@ def process_fold_input(
     ref_max_modified_date: datetime.date | None = None,
     conformer_max_iterations: int | None = None,
     force_output_dir: bool = False,
-) -> folding_input.Input | Sequence[ResultsForSeed]:
+    exploration: exploration_options.Options | None = None,
+) -> folding_input.Input | Sequence[ResultsForSeed] | dict:
   """Runs data pipeline and/or inference on a single fold input.
 
   Args:
@@ -1240,6 +1342,12 @@ def process_fold_input(
 
   if not fold_input.chains:
     raise ValueError('Fold input has no chains.')
+  if exploration is not None:
+    if model_runner is None:
+      raise ValueError('Exploration requires inference.')
+    exploration.workload(
+        len(fold_input.rng_seeds),
+        model_runner._model_config.heads.diffusion.eval.num_samples)
 
   if (
       not force_output_dir
@@ -1257,6 +1365,14 @@ def process_fold_input(
   else:
     print(f'Output will be written in {output_dir}')
 
+  if force_output_dir:
+    # Invalidate old exploration metadata before any query/structure overwrite,
+    # including a new ordinary (non-clustering or pipeline-only) invocation.
+    # Failed replacement runs must never leave selectable stale memberships.
+    for name in ('cluster_memberships.csv', 'cluster_representatives.json',
+                 'exploration_manifest.json'):
+      (pathlib.Path(output_dir) / name).unlink(missing_ok=True)
+
   if data_pipeline_config is None:
     print('Skipping data pipeline...')
   else:
@@ -1267,6 +1383,11 @@ def process_fold_input(
   if model_runner is None:
     print('Skipping model inference...')
     output = fold_input
+  elif exploration is not None and exploration.enabled:
+    output = _run_exploration(
+        fold_input, model_runner, output_dir, exploration, buckets=buckets,
+        ref_max_modified_date=ref_max_modified_date,
+        conformer_max_iterations=conformer_max_iterations)
   else:
     print(
         f'Predicting 3D structure for {fold_input.name} with'
@@ -1291,6 +1412,133 @@ def process_fold_input(
   return output
 
 
+def _run_exploration(
+    fold_input, model_runner, output_dir, options, *, buckets=None,
+    ref_max_modified_date=None, conformer_max_iterations=None,
+):
+  """One prepared target, isolated runs, compact CPU vectors, final clustering."""
+  root = pathlib.Path(output_dir).resolve()
+  samples = model_runner._model_config.heads.diffusion.eval.num_samples
+  workload = options.workload(len(fold_input.rng_seeds), samples)
+  print('Requested exploration workload: ' + json.dumps(workload, sort_keys=True))
+  if bool(getattr(model_runner._model_config, 'return_cluster_features', False)) != options.cluster_models:
+    raise ValueError('Runner configuration does not match requested clustering.')
+  ccd = chemical_components.cached_ccd(user_ccd=fold_input.user_ccd)
+  prepared = featurisation.featurise_input(
+      fold_input=fold_input, buckets=buckets, ccd=ccd, verbose=True,
+      ref_max_modified_date=ref_max_modified_date,
+      conformer_max_iterations=conformer_max_iterations, max_msa=_MAX_MSA.value)
+  if len(prepared) != len(fold_input.rng_seeds):
+    raise ValueError('Prepared features must match requested seeds.')
+  collector = None
+  if options.cluster_models:
+    signature = None
+    for example in prepared:
+      current = clustering_features.layout_signature(example)
+      context = clustering_features.make_context(
+          example, fold_input, **options.feature_options)
+      if signature is not None and signature != current:
+        raise ValueError('Clustering atom layout changed between prepared seeds.')
+      signature = current
+    ligand_chain = str(prepared[0]['token_atoms_layout'].item().chain_id.flat[
+        int(context['ligand_atom_indices'][0])])
+    collector = pose_clustering.InMemoryClusters(
+        options.cluster_k, target_name=fold_input.name,
+        query_input_json=str(root / f'{fold_input.sanitised_name()}_data.json'),
+        ligand_chain=ligand_chain, max_memory_bytes=options.max_memory_bytes,
+        feature_provenance=dict(
+            source='post_confidence_pairformer',
+            pooling='ligand_single_and_bidirectional_pocket_weighted_pairs',
+            normalization='three_equal_unit_norm_blocks',
+            pocket_radius_A=options.radius, pocket_falloff_A=options.falloff,
+            atom_layout_sha256=signature, model_parameters='shared_within_target',
+            interpretation='exploratory_representation_not_validated_pose_states'))
+  manifest = dict(
+      schema_version=1, target_name=fold_input.name,
+      options=options.as_dict(), workload=workload, runs=[],
+      clustering_status='pending' if collector is not None else 'disabled')
+
+  def save_manifest():
+    (root / 'exploration_manifest.json').write_text(
+        json.dumps(manifest, indent=2, allow_nan=False) + '\n')
+
+  def collect_results(results, point, folder):
+    # Keep all ResultsForSeed, inference and array views in a short-lived scope.
+    # Only collector-owned vector copies and scalar metadata may cross runs.
+    for result in results:
+      if result.pose_cluster_layout != signature or result.pose_cluster_ligand_chain != ligand_chain:
+        raise ValueError('Clustering selection/layout changed between sweep combinations.')
+      values = result.pose_cluster_features
+      if values is None:
+        raise RuntimeError('Requested pose features are missing; no coordinate fallback.')
+      for sample, inference in enumerate(result.inference_results):
+        valid = bool(values['pose_cluster_valid'][sample])
+        code = int(values['pose_cluster_reason'][sample])
+        reason = None if valid else (
+            clustering_features.reason_name(code) if code else 'invalid_feature')
+        model_id = f'{point.run_id}:seed-{result.seed}:sample-{sample}'
+        name = f'{fold_input.sanitised_name()}_seed-{result.seed}_sample-{sample}'
+        structure = folder / f'seed-{result.seed}_sample-{sample}' / f'{name}_model.cif'
+        if not structure.is_file():
+          raise FileNotFoundError(f'Ordinary structure output is missing: {structure}')
+        ranking = float(inference.metadata.get('ranking_score', float('nan')))
+        collector.add(
+            model_id, values['pose_cluster_features'][sample], valid=valid, reason=reason,
+            run_id=point.run_id, bias_weight=point.weight, bias_sigma=point.sigma,
+            seed=int(result.seed), sample=sample, structure_path=str(structure),
+            ranking_score=ranking if np.isfinite(ranking) else None)
+
+  save_manifest()
+  for point in options.points:
+    folder = root / point.run_id if options.is_sweep else root
+    folder.mkdir(parents=True, exist_ok=True)
+    run = dict(run_id=point.run_id, bias_weight=point.weight,
+               bias_sigma=point.sigma, output_dir=str(folder.relative_to(root)),
+               status='running')
+    manifest['runs'].append(run)
+    save_manifest()
+    try:
+      runner = model_runner.with_bias(point.weight, point.sigma) if options.is_sweep else model_runner
+      if options.is_sweep:
+        write_fold_input_json(fold_input, folder)
+      results = predict_structure(
+          fold_input, runner, buckets=buckets,
+          ref_max_modified_date=ref_max_modified_date,
+          conformer_max_iterations=conformer_max_iterations,
+          pose_cluster_options=options.feature_options,
+          featurised_examples=prepared)
+      write_outputs(results, folder, fold_input.sanitised_name())
+      run['prediction_status'] = 'complete'
+      run['model_count'] = sum(len(item.inference_results) for item in results)
+      if collector is not None:
+        collect_results(results, point, folder)
+        run['feature_status'] = 'complete'
+      run['status'] = 'complete'
+      save_manifest()
+      # Only pooled vectors/metadata survive across parameter combinations.
+      del results, runner
+    except Exception as exc:
+      run.update(status='failed', error=str(exc))
+      if collector is not None:
+        manifest.update(clustering_status='failed', clustering_error=str(exc))
+        if run.get('prediction_status') == 'complete':
+          run['feature_status'] = 'failed'
+      save_manifest()
+      raise
+  if collector is not None:
+    try:
+      written = collector.write(root)
+      manifest['clustering_status'] = 'complete'
+      manifest['cluster_summary'] = written['report']['summary']
+      print('Pose cluster summary: ' + json.dumps(manifest['cluster_summary'], sort_keys=True))
+    except (ValueError, MemoryError) as exc:
+      manifest.update(clustering_status='failed', clustering_error=str(exc))
+      save_manifest()
+      raise ValueError(f'Clustering failed; ordinary model outputs retained: {exc}') from exc
+  save_manifest()
+  return manifest
+
+
 def main(_):
   # Reject this invalid pair before GPU/model setup, pipeline work or outputs,
   # including pipeline-only invocations. Keep the direct-inference guard too.
@@ -1303,6 +1551,7 @@ def main(_):
         ' --repulsion_from_templates=true.'
     )
   metric = _validate_repulsion_options()
+  exploration = _validate_exploration_options(metric)
   if _JAX_COMPILATION_CACHE_DIR.value is not None:
     jax.config.update(
         'jax_compilation_cache_dir', _JAX_COMPILATION_CACHE_DIR.value
@@ -1441,6 +1690,7 @@ def main(_):
             cut_rmsd=_CUT_RMSD.value,
             num_recycles=_NUM_RECYCLES.value,
             return_embeddings=_SAVE_EMBEDDINGS.value,
+            return_cluster_features=exploration.cluster_models,
             repulsion_metric=metric,
             repulsion_lddt_softness=_REPULSION_LDDT_SOFTNESS.value,
             pocket_bias_enabled=_POCKET_BIAS.value,
@@ -1472,6 +1722,7 @@ def main(_):
         ref_max_modified_date=max_template_date,
         conformer_max_iterations=_CONFORMER_MAX_ITERATIONS.value,
         force_output_dir=_FORCE_OUTPUT_DIR.value,
+        **({'exploration': exploration} if exploration.enabled else {}),
     )
     num_fold_inputs += 1
 
