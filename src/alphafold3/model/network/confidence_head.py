@@ -11,6 +11,7 @@
 """Confidence Head."""
 
 from alphafold3.common import base_config
+from alphafold3.model import clustering_features
 from alphafold3.model import model_config
 from alphafold3.model.atom_layout import atom_layout
 from alphafold3.model.components import haiku_modules as hm
@@ -96,6 +97,7 @@ class ConfidenceHead(hk.Module):
       seq_mask: jnp.ndarray,
       token_atoms_to_pseudo_beta: atom_layout.GatherInfo,
       asym_id: jnp.ndarray,
+      pose_cluster_context: dict[str, jnp.ndarray] | None = None,
   ) -> dict[str, jnp.ndarray]:
     """Builds ConfidenceHead module.
 
@@ -105,6 +107,7 @@ class ConfidenceHead(hk.Module):
       seq_mask: Sequence mask.
       token_atoms_to_pseudo_beta: Pseudo beta info for atom tokens.
       asym_id: Asym ID token features.
+      pose_cluster_context: Optional target-layout context for compact pooling.
 
     Returns:
       Dictionary of results.
@@ -261,13 +264,17 @@ class ConfidenceHead(hk.Module):
         experimentally_resolved_logits, axis=-1
     )[..., 1]
 
-    return {
+    output = {
         'predicted_lddt': predicted_lddt,
         'predicted_experimentally_resolved': predicted_experimentally_resolved,
         'full_pde': pred_distance_error,
         'average_pde': average_pred_distance_error,
         **pae_outputs,
     }
+    if pose_cluster_context is not None:
+      output.update(clustering_features.pool_features(
+          single_act, pair_act, dense_atom_positions, pose_cluster_context))
+    return output
 
   def _get_tmscore_adjusted_pae(
       self,

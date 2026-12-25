@@ -224,6 +224,7 @@ class Model(hk.Module):
     heads: 'Model.HeadsConfig' = base_config.autocreate()
     num_recycles: int = 10
     return_embeddings: bool = False
+    return_cluster_features: bool = False
     n_smooth: int = 10
     bias_sigma: float = 2.0
     bias_weight: float = 100.0
@@ -341,7 +342,11 @@ class Model(hk.Module):
       ligand_metric_context: dict[str, jnp.ndarray] | None = None,
       pocket_reference_weights: jnp.ndarray | None = None,
       dual_reference_sets: tuple | None = None,
+      pose_cluster_context: dict[str, jnp.ndarray] | None = None,
   ) -> ModelResult:
+    if getattr(self.config, 'return_cluster_features', False) and pose_cluster_context is None:
+      raise ValueError(
+          'return_cluster_features requires a pose_cluster_context.')
     if key is None:
       key = hk.next_rng_key()
 
@@ -417,6 +422,11 @@ class Model(hk.Module):
         **ligand_kwargs,
     )
 
+    # Keep the disabled call's actual keyword set and outputs unchanged.
+    confidence_kwargs = {}
+    if getattr(self.config, 'return_cluster_features', False):
+      confidence_kwargs['pose_cluster_context'] = pose_cluster_context
+
     # Compute dist_error_fn over all samples for distance error logging.
     confidence_output = mapping.sharded_map(
         lambda dense_atom_positions: confidence_head.ConfidenceHead(
@@ -427,6 +437,7 @@ class Model(hk.Module):
             seq_mask=batch.token_features.mask,
             token_atoms_to_pseudo_beta=batch.pseudo_beta_info.token_atoms_to_pseudo_beta,
             asym_id=batch.token_features.asym_id,
+            **confidence_kwargs,
         ),
         in_axes=0,
     )(samples['atom_positions'])
