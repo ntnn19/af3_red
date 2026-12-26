@@ -68,6 +68,8 @@ from alphafold3.model import history_admission
 from alphafold3.model import clustering_features
 from alphafold3.model import exploration_options
 from alphafold3.model import pose_clustering
+from alphafold3.model import geometry_quality
+from alphafold3.model import geometry_quality_outputs
 
 _HOME_DIR = pathlib.Path(os.environ.get('HOME'))
 _DEFAULT_MODEL_DIR = _HOME_DIR / 'models'
@@ -89,6 +91,18 @@ _SWEEP_BIAS_WEIGHTS = flags.DEFINE_list(
     'sweep_bias_weights', None, 'Explicit comma-separated single-bank bias weights; opt-in sweep.')
 _SWEEP_BIAS_SIGMAS = flags.DEFINE_list(
     'sweep_bias_sigmas', None, 'Explicit comma-separated single-bank Gaussian sigmas (Å).')
+_GEOMETRY_QUALITY_LABELS = flags.DEFINE_bool(
+    'geometry_quality_labels', False, 'Annotate final models with host-only geometry checks.')
+_GEOMETRY_QUALITY_LIGAND_CHAIN = flags.DEFINE_string(
+    'geometry_quality_ligand_chain', None, 'Query ligand chain for geometry annotations.')
+_GEOMETRY_QUALITY_BOND_TOLERANCE = flags.DEFINE_float(
+    'geometry_quality_bond_tolerance', .15, 'Relative bond-length annotation tolerance.')
+_GEOMETRY_QUALITY_ANGLE_TOLERANCE = flags.DEFINE_float(
+    'geometry_quality_angle_tolerance', 20., 'Bonded-angle annotation tolerance (degrees).')
+_GEOMETRY_QUALITY_CLASH_SCALE = flags.DEFINE_float(
+    'geometry_quality_clash_scale', .75, 'Van der Waals overlap annotation scale.')
+_GEOMETRY_QUALITY_BLOCK_SIZE = flags.DEFINE_integer(
+    'geometry_quality_block_size', 256, 'Host geometry distance block size.')
 
 
 # Input and output paths.
@@ -590,6 +604,72 @@ def _validate_exploration_options(metric):
       run_inference=_RUN_INFERENCE.value)
 
 
+def _validate_geometry_quality_options():
+  """Validate host-only annotation controls before any device/output setup."""
+  options = geometry_quality.Options(
+      ligand_chain=_GEOMETRY_QUALITY_LIGAND_CHAIN.value,
+      bond_relative_tolerance=_GEOMETRY_QUALITY_BOND_TOLERANCE.value,
+      angle_tolerance_degrees=_GEOMETRY_QUALITY_ANGLE_TOLERANCE.value,
+      clash_scale=_GEOMETRY_QUALITY_CLASH_SCALE.value,
+      protein_block_size=_GEOMETRY_QUALITY_BLOCK_SIZE.value)
+  if not _GEOMETRY_QUALITY_LABELS.value:
+    if options != geometry_quality.Options():
+      raise ValueError('Nondefault geometry options require --geometry_quality_labels=true.')
+    return None
+  if not _RUN_INFERENCE.value:
+    raise ValueError('--geometry_quality_labels requires inference; pipeline-only is unsupported.')
+  selectors = {
+      value for value in (
+          options.ligand_chain, _CLUSTER_LIGAND_CHAIN.value,
+          _REPULSION_LIGAND_CHAIN.value) if value is not None}
+  if len(selectors) > 1:
+    raise ValueError('Conflicting ligand selectors for geometry, clustering or repulsion.')
+  # An existing explicit selector also disambiguates annotations, never vice versa.
+  if options.ligand_chain is None and selectors:
+    options = dataclasses.replace(options, ligand_chain=next(iter(selectors)))
+  return options
+
+
+def _select_geometry_quality_context(examples, fold_input, ccd, options):
+  """Freeze the first valid prepared reference, or the first incomplete one."""
+  first = None
+  for example in examples:
+    context = geometry_quality.make_context(example, fold_input, ccd, options)
+    if context.reference_geometry_valid:
+      return context
+    if first is None:
+      first = context
+  if first is None:
+    raise ValueError('Geometry annotations require at least one prepared example.')
+  return first
+
+
+def _collect_geometry_quality_annotations(
+    results, collector, fold_input, folder, *, run_id, weight, sigma,
+):
+  """Retain only detached assessments/scalars; use ordinary writer filenames."""
+  annotations = {}
+  for result in results:
+    assessments = result.geometry_quality_assessments
+    if assessments is None or len(assessments) != len(result.inference_results):
+      raise ValueError('Missing or inconsistent per-sample geometry assessments.')
+    for sample, (inference, assessment) in enumerate(
+        zip(result.inference_results, assessments, strict=True)):
+      model_id = f'{run_id}:seed-{result.seed}:sample-{sample}'
+      name = f'{fold_input.sanitised_name()}_seed-{result.seed}_sample-{sample}'
+      structure = pathlib.Path(folder) / f'seed-{result.seed}_sample-{sample}' / f'{name}_model.cif'
+      if not structure.is_file():
+        raise FileNotFoundError(f'Ordinary structure output is missing: {structure}')
+      ranking = float(inference.metadata.get('ranking_score', float('nan')))
+      annotations[model_id] = collector.add(
+          model_id, assessment, run_id=run_id,
+          seed=int(result.seed), sample=sample,
+          bias_weight=float(weight), bias_sigma=float(sigma),
+          structure_path=str(structure),
+          ranking_score=ranking if np.isfinite(ranking) else None)
+  return annotations
+
+
 def make_model_config(
     *,
     flash_attention_implementation: attention.Implementation = 'triton',
@@ -816,6 +896,7 @@ class ResultsForSeed:
   pose_cluster_features: dict[str, np.ndarray] | None = None
   pose_cluster_ligand_chain: str | None = None
   pose_cluster_layout: str | None = None
+  geometry_quality_assessments: Sequence[dict] | None = None
 
 def predict_structure(
     fold_input: folding_input.Input,
@@ -825,6 +906,8 @@ def predict_structure(
     conformer_max_iterations: int | None = None,
     pose_cluster_options: dict | None = None,
     featurised_examples: Sequence | None = None,
+    geometry_quality_options: geometry_quality.Options | None = None,
+    geometry_quality_context: geometry_quality.Context | None = None,
 ) -> Sequence[ResultsForSeed]:
   """Runs the full inference pipeline to predict structures for each seed."""
 
@@ -863,6 +946,9 @@ def predict_structure(
     )
   if len(featurised_examples) != len(fold_input.rng_seeds):
     raise ValueError('Prepared features must match the requested seed count.')
+  if geometry_quality_options is not None and geometry_quality_context is None:
+    geometry_quality_context = _select_geometry_quality_context(
+        featurised_examples, fold_input, ccd, geometry_quality_options)
   print(
       f'Featurising data with {len(fold_input.rng_seeds)} seed(s) took'
       f' {time.time() - featurisation_start_time:.2f} seconds.'
@@ -1126,6 +1212,18 @@ def predict_structure(
         f'Running model inference with seed {seed} took'
         f' {time.time() - inference_start_time:.2f} seconds.'
     )
+    assessments = None
+    if geometry_quality_options is not None:
+      # Final dense diffusion output only. Nothing is forwarded to model/JIT,
+      # reference/history admission, confidence features, ranking or selection.
+      positions = np.asarray(jax.device_get(
+          result['diffusion_samples']['atom_positions']))
+      if positions.ndim < 1 or positions.shape[0] != num_samples:
+        raise ValueError('Geometry output sample axis does not match requested samples.')
+      assessments = [
+          geometry_quality.evaluate(geometry_quality_context, sample, example=example)
+          for sample in positions]
+      del positions
     print(f'Extracting inference results with seed {seed}...')
     extract_structures = time.time()
     inference_results, embeddings = (
@@ -1163,6 +1261,7 @@ def predict_structure(
             pose_cluster_features=compact_features,
             pose_cluster_ligand_chain=cluster_chain,
             pose_cluster_layout=cluster_layout,
+            geometry_quality_assessments=assessments,
         )
     )
   print(
@@ -1277,6 +1376,7 @@ def process_fold_input(
     conformer_max_iterations: int | None = None,
     force_output_dir: bool = False,
     exploration: exploration_options.Options | None = None,
+    geometry_quality_options: geometry_quality.Options | None = None,
 ) -> folding_input.Input:
   ...
 
@@ -1292,6 +1392,7 @@ def process_fold_input(
     conformer_max_iterations: int | None = None,
     force_output_dir: bool = False,
     exploration: exploration_options.Options | None = None,
+    geometry_quality_options: geometry_quality.Options | None = None,
 ) -> Sequence[ResultsForSeed] | dict:
   ...
 
@@ -1306,6 +1407,7 @@ def process_fold_input(
     conformer_max_iterations: int | None = None,
     force_output_dir: bool = False,
     exploration: exploration_options.Options | None = None,
+    geometry_quality_options: geometry_quality.Options | None = None,
 ) -> folding_input.Input | Sequence[ResultsForSeed] | dict:
   """Runs data pipeline and/or inference on a single fold input.
 
@@ -1342,6 +1444,8 @@ def process_fold_input(
 
   if not fold_input.chains:
     raise ValueError('Fold input has no chains.')
+  if geometry_quality_options is not None and model_runner is None:
+    raise ValueError('Geometry annotations require inference.')
   if exploration is not None:
     if model_runner is None:
       raise ValueError('Exploration requires inference.')
@@ -1370,7 +1474,8 @@ def process_fold_input(
     # including a new ordinary (non-clustering or pipeline-only) invocation.
     # Failed replacement runs must never leave selectable stale memberships.
     for name in ('cluster_memberships.csv', 'cluster_representatives.json',
-                 'exploration_manifest.json'):
+                 'exploration_manifest.json', 'geometry_quality.csv',
+                 'geometry_quality.json'):
       (pathlib.Path(output_dir) / name).unlink(missing_ok=True)
 
   if data_pipeline_config is None:
@@ -1387,8 +1492,17 @@ def process_fold_input(
     output = _run_exploration(
         fold_input, model_runner, output_dir, exploration, buckets=buckets,
         ref_max_modified_date=ref_max_modified_date,
-        conformer_max_iterations=conformer_max_iterations)
+        conformer_max_iterations=conformer_max_iterations,
+        **({'geometry_quality_options': geometry_quality_options}
+           if geometry_quality_options is not None else {}))
   else:
+    quality = None
+    if geometry_quality_options is not None:
+      quality = geometry_quality_outputs.ReportCollector(
+          fold_input.name,
+          pathlib.Path(output_dir) / f'{fold_input.sanitised_name()}_data.json',
+          geometry_quality_options)
+      quality.write(output_dir, status='partial')
     print(
         f'Predicting 3D structure for {fold_input.name} with'
         f' {len(fold_input.rng_seeds)} seed(s)...'
@@ -1399,6 +1513,8 @@ def process_fold_input(
         buckets=buckets,
         ref_max_modified_date=ref_max_modified_date,
         conformer_max_iterations=conformer_max_iterations,
+        **({'geometry_quality_options': geometry_quality_options}
+           if geometry_quality_options is not None else {}),
     )
     print(f'Writing outputs with {len(fold_input.rng_seeds)} seed(s)...')
     write_outputs(
@@ -1406,6 +1522,12 @@ def process_fold_input(
         output_dir=output_dir,
         job_name=fold_input.sanitised_name(),
     )
+    if quality is not None:
+      _collect_geometry_quality_annotations(
+          all_inference_results, quality, fold_input, output_dir,
+          run_id='single', weight=model_runner._model_config.bias_weight,
+          sigma=model_runner._model_config.bias_sigma)
+      quality.write(output_dir, status='complete')
     output = all_inference_results
 
   print(f'Fold job {fold_input.name} done, output written to {output_dir}\n')
@@ -1415,6 +1537,7 @@ def process_fold_input(
 def _run_exploration(
     fold_input, model_runner, output_dir, options, *, buckets=None,
     ref_max_modified_date=None, conformer_max_iterations=None,
+    geometry_quality_options=None,
 ):
   """One prepared target, isolated runs, compact CPU vectors, final clustering."""
   root = pathlib.Path(output_dir).resolve()
@@ -1430,6 +1553,17 @@ def _run_exploration(
       conformer_max_iterations=conformer_max_iterations, max_msa=_MAX_MSA.value)
   if len(prepared) != len(fold_input.rng_seeds):
     raise ValueError('Prepared features must match requested seeds.')
+  quality = None
+  quality_kwargs = {}
+  if geometry_quality_options is not None:
+    quality = geometry_quality_outputs.ReportCollector(
+        fold_input.name, root / f'{fold_input.sanitised_name()}_data.json',
+        geometry_quality_options)
+    quality.write(root, status='partial')
+    quality_kwargs = dict(
+        geometry_quality_options=geometry_quality_options,
+        geometry_quality_context=_select_geometry_quality_context(
+            prepared, fold_input, ccd, geometry_quality_options))
   collector = None
   if options.cluster_models:
     signature = None
@@ -1457,12 +1591,15 @@ def _run_exploration(
       schema_version=1, target_name=fold_input.name,
       options=options.as_dict(), workload=workload, runs=[],
       clustering_status='pending' if collector is not None else 'disabled')
+  if quality is not None:
+    manifest.update(geometry_quality_status='pending',
+                    geometry_quality_options=geometry_quality_options.as_dict())
 
   def save_manifest():
     (root / 'exploration_manifest.json').write_text(
         json.dumps(manifest, indent=2, allow_nan=False) + '\n')
 
-  def collect_results(results, point, folder):
+  def collect_results(results, point, folder, annotations):
     # Keep all ResultsForSeed, inference and array views in a short-lived scope.
     # Only collector-owned vector copies and scalar metadata may cross runs.
     for result in results:
@@ -1486,10 +1623,11 @@ def _run_exploration(
             model_id, values['pose_cluster_features'][sample], valid=valid, reason=reason,
             run_id=point.run_id, bias_weight=point.weight, bias_sigma=point.sigma,
             seed=int(result.seed), sample=sample, structure_path=str(structure),
-            ranking_score=ranking if np.isfinite(ranking) else None)
+            ranking_score=ranking if np.isfinite(ranking) else None,
+            **(annotations[model_id] if quality is not None else {}))
 
   save_manifest()
-  for point in options.points:
+  for point_index, point in enumerate(options.points):
     folder = root / point.run_id if options.is_sweep else root
     folder.mkdir(parents=True, exist_ok=True)
     run = dict(run_id=point.run_id, bias_weight=point.weight,
@@ -1497,6 +1635,7 @@ def _run_exploration(
                status='running')
     manifest['runs'].append(run)
     save_manifest()
+    stage = 'prediction'
     try:
       runner = model_runner.with_bias(point.weight, point.sigma) if options.is_sweep else model_runner
       if options.is_sweep:
@@ -1506,20 +1645,44 @@ def _run_exploration(
           ref_max_modified_date=ref_max_modified_date,
           conformer_max_iterations=conformer_max_iterations,
           pose_cluster_options=options.feature_options,
-          featurised_examples=prepared)
+          featurised_examples=prepared,
+          **quality_kwargs)
       write_outputs(results, folder, fold_input.sanitised_name())
       run['prediction_status'] = 'complete'
       run['model_count'] = sum(len(item.inference_results) for item in results)
+      annotations = {}
+      if quality is not None:
+        stage = 'geometry_quality'
+        annotations = _collect_geometry_quality_annotations(
+            results, quality, fold_input, folder, run_id=point.run_id,
+            weight=point.weight, sigma=point.sigma)
+        quality.write(root, status='partial')
+        # Even a final-point feature collection failure must not discard a
+        # completed target's independent geometry annotations.
+        if point_index == len(options.points) - 1:
+          quality.write(root, status='complete')
+          manifest['geometry_quality_status'] = 'complete'
+        else:
+          manifest['geometry_quality_status'] = 'partial'
+        run['geometry_quality_status'] = 'complete'
       if collector is not None:
-        collect_results(results, point, folder)
+        stage = 'features'
+        collect_results(results, point, folder, annotations)
         run['feature_status'] = 'complete'
       run['status'] = 'complete'
       save_manifest()
       # Only pooled vectors/metadata survive across parameter combinations.
-      del results, runner
+      del results, runner, annotations
     except Exception as exc:
       run.update(status='failed', error=str(exc))
-      if collector is not None:
+      if stage == 'geometry_quality':
+        run['geometry_quality_status'] = 'failed'
+        manifest.update(geometry_quality_status='failed',
+                        geometry_quality_error=str(exc))
+        if collector is not None:
+          manifest.update(clustering_status='blocked',
+                          clustering_blocked_by='geometry_quality')
+      elif collector is not None:
         manifest.update(clustering_status='failed', clustering_error=str(exc))
         if run.get('prediction_status') == 'complete':
           run['feature_status'] = 'failed'
@@ -1552,6 +1715,7 @@ def main(_):
     )
   metric = _validate_repulsion_options()
   exploration = _validate_exploration_options(metric)
+  geometry_options = _validate_geometry_quality_options()
   if _JAX_COMPILATION_CACHE_DIR.value is not None:
     jax.config.update(
         'jax_compilation_cache_dir', _JAX_COMPILATION_CACHE_DIR.value
@@ -1723,6 +1887,8 @@ def main(_):
         conformer_max_iterations=_CONFORMER_MAX_ITERATIONS.value,
         force_output_dir=_FORCE_OUTPUT_DIR.value,
         **({'exploration': exploration} if exploration.enabled else {}),
+        **({'geometry_quality_options': geometry_options}
+           if geometry_options is not None else {}),
     )
     num_fold_inputs += 1
 
