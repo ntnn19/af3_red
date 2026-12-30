@@ -19,6 +19,7 @@ import numpy as np
 from alphafold3.model import external_references
 from alphafold3.model import ligand_references
 from alphafold3.model import pocket_references
+from alphafold3.model import reference_confidence
 from alphafold3.model import repulsion_bank
 
 
@@ -80,10 +81,11 @@ class DualReferenceBank:
       attract_weight=100., repel_weight=100., attract_sigma=2., repel_sigma=2.,
       normalization='mean', pocket_enabled=False, ligand_chain=None,
       max_symmetries=4096, softness=.1, source='reference', radius=6.,
-      falloff=4.,
+      falloff=4., plddt_min=60.,
   ):
     if attract_manifest is None and repel_manifest is None:
       raise ValueError('At least one attraction or repulsion manifest is required.')
+    plddt_min = reference_confidence.validate_cutoff(plddt_min)
     if normalization not in ('sum', 'mean'):
       raise ValueError('normalization must be sum or mean.')
     if not isinstance(pocket_enabled, (bool, np.bool_)):
@@ -123,21 +125,27 @@ class DualReferenceBank:
               fold_input=fold_input, ccd=ccd, metric=metric,
               manifest_path=manifest, from_templates=False,
               ligand_chain=ligand_chain, max_symmetries=max_symmetries,
-              softness=softness, **common)
+              softness=softness, plddt_min=plddt_min, **common)
           if pocket_enabled:
             options.update(source=source, radius=radius, falloff=falloff)
           bank = factory.create(example, **options)
         else:
           external = external_references.load_external_references(
-              manifest, example, fold_input)
+              manifest, example, fold_input, plddt_min=plddt_min)
           bank = repulsion_bank.RepulsionBank.create(
               example, external=external, **common)
           bank.names = list(external.names)
           bank.metric = metric
+          confidence = {row['name']: row for row in external.diagnostics}
           bank.diagnostics = [
               dict(event='reference_load', reference=name, status='usable',
-                   metric=metric)
+                   metric=metric, reference_origin='manifest',
+                   **(dict(reference_confidence=confidence[name])
+                      if name in confidence else {}))
               for name in external.names]
+      except reference_confidence.ReferenceConfidenceError as exc:
+        raise reference_confidence.ReferenceConfidenceError(
+            f'{role} manifest {str(manifest)!r}: {exc}') from exc
       except (ValueError, OSError) as exc:
         raise ValueError(f'{role} manifest {str(manifest)!r}: {exc}') from exc
       count = int(np.count_nonzero(bank.active))

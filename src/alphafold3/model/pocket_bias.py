@@ -321,7 +321,8 @@ def energy_and_grad(positions, references, reference_atom_masks, active,
                     context: Mapping[str, object], metric, noise_level, sigma,
                     weight, bias_tmin, softness=.1, *, reference_weights,
                     source="reference", radius=6., falloff=4.,
-                    mode="repel"):
+                    mode="repel", attraction_potential="gaussian",
+                    attraction_huber_delta=1.0):
     """Return ``(update[T,A,3], valid[K], reason[K])`` with positive drift sign.
 
     Region sources: cached reference, current noisy ligand geometry (computed
@@ -336,14 +337,21 @@ def energy_and_grad(positions, references, reference_atom_masks, active,
     Reference scalars are differentiated *inside* a forward scan, with mobility
     applied before summation, avoiding a K-reference reverse-mode tape.
 
-    ``mode='attract'`` returns exactly the negated update (pulling predictions
-    toward the references instead of pushing them away); region computation,
-    gates, validity and reason codes are unchanged.
+    Gaussian ``mode='attract'`` returns exactly the negated existing update.
+    For ``bisymrmsd`` only, opt-in pseudo-Huber attraction applies the same
+    mobility to +grad(U), for descent under the sampler's negative timestep.
+    Its noise scaling is shared with ligand_metrics.pseudo_huber_energy.
+    Repulsion is unchanged. Region computation, gates and validity remain.
     """
     metric = _metric_name(metric)
     if mode not in ("repel", "attract"):
         raise ValueError(f"Unknown bias mode: {mode!r}.")
-    direction = 1.0 if mode == "repel" else -1.0
+    if attraction_potential not in ("gaussian", "pseudo_huber"):
+        raise ValueError(f"Unknown attraction_potential: {attraction_potential!r}.")
+    pseudo_huber = mode == "attract" and attraction_potential == "pseudo_huber"
+    if pseudo_huber and metric != "bisymrmsd":
+        raise ValueError("pseudo_huber attraction requires metric=bisymrmsd.")
+    direction = 1.0 if mode == "repel" or pseudo_huber else -1.0
     if source not in ("reference", "noisy", "combined"):
         raise ValueError("source must be reference, noisy, or combined")
     positions, references = jnp.asarray(positions), jnp.asarray(references)
@@ -374,6 +382,11 @@ def energy_and_grad(positions, references, reference_atom_masks, active,
         parameter_ok &= jnp.isfinite(sigma) & (sigma >= 0) & (width > 0)
     safe_width = jnp.where(jnp.isfinite(width) & (width > 0), width, 1)
     safe_weight = jnp.where(jnp.isfinite(weight), weight, 0)
+    if pseudo_huber:
+        delta = jnp.asarray(attraction_huber_delta, dtype=dtype)
+        delta_ok = jnp.isfinite(delta) & (delta > 0)
+        parameter_ok &= delta_ok
+        safe_delta = jnp.where(delta_ok, delta, 1)
     gate = (noise_level > bias_tmin) & (weight > 0)
     _, _, tokens = _indices(context, positions)
     if source in ("noisy", "combined"):
@@ -429,6 +442,9 @@ def energy_and_grad(positions, references, reference_atom_masks, active,
                 def usable():
                     if metric == "lddtpli":
                         return safe_weight * result["smooth_score"]
+                    if pseudo_huber:
+                        return lm.pseudo_huber_energy(
+                            result["min_msd"], safe_width, safe_weight, safe_delta)
                     return safe_weight * jnp.exp(
                         -result["min_msd"] / (2 * jnp.square(safe_width)))
 

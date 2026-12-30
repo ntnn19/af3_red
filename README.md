@@ -7,6 +7,15 @@ AF3-ReD is a derivative work of AF3, which is distributed under the Creative Com
 
 ## Usage
 
+### Optional pseudo-Huber attraction (v8 extension)
+
+Add `--attraction_potential=pseudo_huber` to fixed-reference BiSyRMSD
+attraction, with or without pocket guidance. The dimensionless transition
+multiplier is `--attraction_huber_delta=1.0`. Gaussian remains the default,
+and repulsion is unchanged, including the repulsive bank in dual mode.
+This is a nonvanishing-tail attraction option, not a demonstrated pose-accuracy
+improvement. See [formula, compatibility, and examples](PSEUDO_HUBER_ATTRACTION.md).
+
 ### BiSyRMSD first-seed history admission (v8 extension)
 
 With `--repulsion_metric=bisymrmsd` (or `biSymRMSD`), default

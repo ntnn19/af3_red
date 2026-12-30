@@ -88,7 +88,8 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
              ligand_chain=None, max_symmetries=4096, softness=.1,
              source='reference', radius=6., falloff=4.,
              history_admission_metric='ca_rmsd',
-             history_admission_restrict=True, history_admission_cutoff=.5):
+             history_admission_restrict=True, history_admission_cutoff=.5,
+             plddt_min=60.):
     metric = lr.canonical_metric(metric)
     if source not in ('reference', 'noisy', 'combined'):
       raise ValueError('source must be reference, noisy, or combined.')
@@ -103,6 +104,8 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
     softness = _positive_scalar(softness, 'softness')
     radius = _positive_scalar(radius, 'radius', zero=True)
     falloff = _positive_scalar(falloff, 'falloff')
+    if manifest_path is not None:
+      plddt_min = lr.rc.validate_cutoff(plddt_min)
     if manifest_path is None:
       if not history_enabled:
         raise ValueError('Pocket guidance requires a reference manifest path '
@@ -183,7 +186,13 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
       try:
         xyz, observed = lr._map_fixed(
             entry, example, fold_input, ccd, chemistry,
-            require_ligand=require_ligand)
+            require_ligand=require_ligand, plddt_min=plddt_min,
+            diagnostics=record)
+        metadata.update({
+            key: record[key] for key in (
+                'reference_confidence', 'coordinate_heavy_atoms',
+                'coordinate_protein_atoms', 'coordinate_protein_residues')
+            if key in record})
         weights, evaluated = bank._admission(xyz, observed)
         bank.positions[index] = xyz
         bank.atom_mask[index] = observed
@@ -197,6 +206,8 @@ class PocketRepulsionBank(lr.LigandRepulsionBank):
             protein_coverage=bank._coverage(observed),
             cached_weights=bank._weight_summary(weights),
             admission_guidance=_score_record(evaluated))
+      except lr.rc.ReferenceConfidenceError:
+        raise
       except (ValueError, OSError, RuntimeError) as exc:
         bank._fixed_reasons[index] = str(exc)
         record.update(status='skipped', reason=str(exc))

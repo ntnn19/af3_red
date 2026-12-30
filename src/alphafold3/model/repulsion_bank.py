@@ -59,6 +59,18 @@ class RepulsionBank:
         raise ValueError('External-reference positions do not match the target.')
       if external.residue_mask.shape != residue_mask[:external_count].shape:
         raise ValueError('External-reference masks do not match the target.')
+      coordinate_mask = getattr(external, 'coordinate_mask', None)
+      if coordinate_mask is not None:
+        if coordinate_mask.shape != residue_mask[:external_count].shape:
+          raise ValueError('External-reference coordinate masks do not match the target.')
+        all_ca = (
+            (np.asarray(layout.atom_name) == 'CA') & atom_mask
+            & np.asarray(example['is_protein'], bool)[:, None])
+        for index, name in enumerate(external.names):
+          covered = all_ca & coordinate_mask[index, :, None]
+          if not np.isfinite(external.positions[index][covered]).all():
+            raise ValueError(
+                f'External reference {name!r} has nonfinite coordinate-covered CA.')
       for index, name in enumerate(external.names):
         selected = ca_mask & external.residue_mask[index, :, None]
         xyz = np.asarray(external.positions[index][selected], dtype=np.float64)

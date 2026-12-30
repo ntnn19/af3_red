@@ -29,6 +29,7 @@ from rdkit import Chem
 from alphafold3.model import external_references as er
 from alphafold3.model import history_admission as ha
 from alphafold3.model import ligand_metrics as lm
+from alphafold3.model import reference_confidence as rc
 
 
 class Unscorable(ValueError):
@@ -406,13 +407,22 @@ def _crosslinked_ligand(text, ligand_chain):
   return False
 
 
-def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=True):
+def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=True,
+               plddt_min=60., diagnostics=None):
+  """Validate manifest confidence before ligand skips; apply after validation.
+
+  ``diagnostics`` is an optional output dictionary; the two-array return API is
+  unchanged. Embedded templates deliberately retain their historical policy.
+  """
   if chemistry is None:
     raise Unscorable('query ligand chemistry unavailable')
+  manifest = '_mmcif' not in entry
+  if manifest:
+    plddt_min = rc.validate_cutoff(plddt_min)
   text = entry.get('_mmcif')
   if text is None:
     text = entry['_path'].read_text(encoding='utf-8')
-  parsed = _parse_all(text)
+  parsed = _parse_all(rc.parsing_text(text) if manifest else text)
   residues = list(parsed.iter_residues(include_unresolved=True))
   atoms = list(parsed.iter_atoms())
   protein_chains = {r['chain_id'] for r in residues
@@ -436,6 +446,8 @@ def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=Tru
     source_atoms[key] = atom
     atoms_by_residue[key[:2]].append(atom)
   query_chains = {chain.id: chain for chain in fold_input.protein_chains}
+  mapped_residues = set()
+  mapped_targets = []
   for mapping in entry['chains']:
     qid, rid = mapping['queryChain'], mapping['referenceChain']
     sequence = query_chains[qid].sequence
@@ -448,6 +460,9 @@ def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=Tru
       if rj >= len(source_residues):
         raise Unscorable('reference residue index out of bounds')
       residue = source_residues[rj]
+      key = (rid, residue['res_id'])
+      mapped_residues.add(key)
+      mapped_targets.append((key, qid, qi + 1))
       letter = er._AMINO_ACIDS.get(residue['res_name'])
       if not mapping.get('allowSequenceMismatch', False) and sequence[qi] != letter:
         raise Unscorable(
@@ -463,8 +478,40 @@ def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=Tru
           raise Unscorable('nonfinite observed protein reference coordinate')
         positions.reshape(-1, 3)[slot] = xyz
         observed.flat[slot] = True
-  if not require_ligand:
+  # Assess each mapped protein before ligand-specific skippable failures can
+  # hide invalid raw confidence. Cache, but do not apply the mask until all
+  # coordinates and requested ligand chemistry have been validated.
+  if manifest:
+    keep, confidence = rc.assess(
+        text, parsed, mapped_residues, cutoff=plddt_min,
+        where=f'reference {entry["name"]!r}')
+
+  def finish():
+    # This runs only after coordinate, sequence and (when requested) whole-
+    # ligand chemistry validation. Confidence never repairs invalid geometry.
+    protein = np.asarray(example['is_protein'], bool)[:, None]
+    ca = np.asarray(qnames) == 'CA'
+    coordinate_atoms = int(observed.sum())
+    coordinate_protein_atoms = int((observed & protein).sum())
+    coordinate_residues = int(np.any(observed & protein & ca, axis=-1).sum())
+    record = dict(
+        coordinate_heavy_atoms=coordinate_atoms,
+        coordinate_protein_atoms=coordinate_protein_atoms,
+        coordinate_protein_residues=coordinate_residues)
+    if manifest:
+      for key, qid, resid in mapped_targets:
+        if not keep[key]:
+          observed[(qchains == qid) & (qres == resid) & protein] = False
+      record['reference_confidence'] = dict(
+          confidence, coordinate_coverage=coordinate_residues,
+          reliable_coordinate_coverage=int(
+              np.any(observed & protein & ca, axis=-1).sum()))
+    if diagnostics is not None:
+      diagnostics.update(record)
     return positions, observed
+
+  if not require_ligand:
+    return finish()
   # Whole nonpolymer chains with one residue are eligible reference ligands.
   candidates = []
   selector = entry.get('referenceLigandChain')
@@ -527,7 +574,7 @@ def _map_fixed(entry, example, fold_input, ccd, chemistry, *, require_ligand=Tru
       raise Unscorable('nonfinite observed ligand reference coordinate')
     positions.reshape(-1, 3)[slot] = xyz
     observed.flat[slot] = True
-  return positions, observed
+  return finish()
 
 
 @dataclasses.dataclass
@@ -563,7 +610,8 @@ class LigandRepulsionBank:
              allow_template_sequence_mismatch=False, history_enabled=True,
              ligand_chain=None, max_symmetries=4096, softness=.1,
              history_admission_metric='ca_rmsd',
-             history_admission_restrict=True, history_admission_cutoff=.5):
+             history_admission_restrict=True, history_admission_cutoff=.5,
+             plddt_min=60.):
     metric = canonical_metric(metric)
     if metric == 'ca_rmsd':
       raise ValueError('Use the legacy bank for ca_rmsd.')
@@ -572,6 +620,8 @@ class LigandRepulsionBank:
       raise ValueError('num_seeds and num_samples must be positive integers.')
     if not np.isfinite(softness) or softness <= 0:
       raise ValueError('LDDT softness must be finite and positive.')
+    if manifest_path is not None:
+      plddt_min = rc.validate_cutoff(plddt_min)
     context, chemistry, query_reason = make_context(
         example, fold_input, ccd, fit_mask, ligand_chain=ligand_chain,
         max_symmetries=max_symmetries)
@@ -618,10 +668,15 @@ class LigandRepulsionBank:
       logging.warning('Ligand metric query skipped: %s', query_reason)
     layout = example['token_atoms_layout'].item()
     for index, entry in enumerate(entries):
+      record = dict(
+          event='reference_load', reference=entry['name'], metric=metric,
+          reference_origin='template' if '_mmcif' in entry else 'manifest')
       try:
         if query_reason:
           raise Unscorable(query_reason)
-        xyz, observed = _map_fixed(entry, example, fold_input, ccd, chemistry)
+        xyz, observed = _map_fixed(
+            entry, example, fold_input, ccd, chemistry,
+            plddt_min=plddt_min, diagnostics=record)
         evaluated = bank._score(xyz, xyz, observed)
         if not bool(evaluated['valid']):
           raise Unscorable(lm.reason_name(evaluated['reason_code']))
@@ -631,15 +686,14 @@ class LigandRepulsionBank:
             observed & (np.asarray(layout.atom_name) == 'CA')
             & np.asarray(example['is_protein'], bool)[:, None], axis=-1)
         bank.active[index] = True
-        bank.diagnostics.append(dict(
-            event='reference_load', reference=entry['name'], status='usable',
-            metric=metric, observed_heavy_atoms=int(observed.sum())))
+        record.update(status='usable', observed_heavy_atoms=int(observed.sum()))
+      except rc.ReferenceConfidenceError:
+        raise
       except (Unscorable, ValueError, OSError, RuntimeError) as exc:
         bank._fixed_reasons[index] = str(exc)
-        bank.diagnostics.append(dict(
-            event='reference_load', reference=entry['name'], status='skipped',
-            metric=metric, reason=str(exc)))
+        record.update(status='skipped', reason=str(exc))
         logging.warning('Ligand reference %s skipped: %s', entry['name'], exc)
+      bank.diagnostics.append(record)
     return bank
 
   def _score(self, model, reference, observed):

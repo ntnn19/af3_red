@@ -1,4 +1,4 @@
-"""Mapping-conditioned ligand metrics and differentiable repulsive energies.
+"""Mapping-conditioned ligand metrics and differentiable guidance energies.
 
 This module deliberately imports only JAX/NumPy and the Python standard library;
 it can be imported by file without importing the AlphaFold/native stack.
@@ -43,6 +43,11 @@ negative diffusion timestep gives repulsion.  V is a sum over usable references:
 ``weight * smooth_LDDT_PLI`` for LDDT.  Both are gated by noise_level > bias_tmin.
 There is no displacement broadcast, force smoothing, or RMSD sigma in LDDT.
 The legacy CA metric is intentionally outside this module.
+
+Gaussian attraction negates the existing repulsive gradient. Opt-in
+``attraction_potential='pseudo_huber'`` instead returns the positive gradient
+of a noise-scaled pseudo-Huber well on the SAME minimum squared displacement.
+It is supported only for BiSyRMSD attraction and never changes repulsion.
 """
 
 from __future__ import annotations
@@ -239,6 +244,13 @@ def _prepare(positions, reference, reference_mask, context):
     model_protein_ok, ref_protein_ok = (
         model_observed.reshape(-1)[protein], ref_observed.reshape(-1)[protein]
     )
+    # Excluded finite coordinates can overflow distances/squares before a
+    # downstream mask (0 * inf is NaN). Keep observation flags/counts intact;
+    # only sanitize computational protein inputs. Retain reference coordinates
+    # when the model is missing so its LDDT contacts still count as unfulfilled.
+    model_protein = jnp.where(
+        (model_protein_ok & ref_protein_ok)[:, None], model_protein, 0)
+    ref_protein = jnp.where(ref_protein_ok[:, None], ref_protein, 0)
     supported = jnp.asarray(context.get("supported", True), dtype=bool)
     ligand_ok = jnp.all(model_ligand_ok) & jnp.all(ref_ligand_ok)
     protein_ok = jnp.any(model_protein_ok & ref_protein_ok)
@@ -441,6 +453,47 @@ def score(
     return lax.cond(reason == int(ReasonCode.OK), compute, invalid)
 
 
+@jax.custom_jvp
+def _pseudo_huber_scaled(scaled_msd, transition):
+    """Rationalized unit well with an analytic squared-distance derivative."""
+    radius = jnp.sqrt(scaled_msd)
+    hypotenuse = jnp.hypot(transition, radius)
+    ratio = transition / hypotenuse
+    # Near field avoids c*r overflow for huge c; far field avoids x/c**2
+    # overflow (or c/h underflow in the energy) for tiny positive c.
+    near = scaled_msd * (ratio / (1 + ratio))
+    far = transition * (radius * ((radius / hypotenuse) / (1 + ratio)))
+    return jnp.where(transition >= radius, near, far)
+
+
+@_pseudo_huber_scaled.defjvp
+def _pseudo_huber_scaled_jvp(primals, tangents):
+    x, c = primals
+    dx, dc = tangents
+    radius = jnp.sqrt(x)
+    hypotenuse = jnp.hypot(c, radius)
+    ratio = c / hypotenuse
+    derivative_x = .5 * ratio
+    derivative_c = radius * ((radius / hypotenuse)**3 / (1 + ratio)**2)
+    # In particular, dU/dx=1/2 at x=0. Never differentiate sqrt(x), whose
+    # singular derivative would otherwise contaminate identity gradients.
+    return _pseudo_huber_scaled(x, c), derivative_x * dx + derivative_c * dc
+
+
+def pseudo_huber_energy(min_msd, width, weight, transition=1.0):
+    """Noise-scaled well, with no differentiated RMSD or zero cancellation.
+
+    Inputs must have nonnegative min_msd/weight and positive width/transition.
+    With ``s=width`` and ``c=transition``, this is
+    ``weight*c**2*(sqrt(1+min_msd/(c*s)**2)-1)``. The rationalized form retains
+    small energies and a finite derivative at zero without differentiating
+    through sqrt(min_msd). Its radial derivative approaches weight*c/s.
+    This scalar bound is not a bound on Cartesian or diffusion-step updates.
+    """
+    scaled_msd = min_msd / width / width
+    return weight * _pseudo_huber_scaled(scaled_msd, transition)
+
+
 def energy_and_grad(
     positions,
     references,
@@ -454,6 +507,9 @@ def energy_and_grad(
     bias_tmin,
     softness=0.1,
     mode="repel",
+    *,
+    attraction_potential="gaussian",
+    attraction_huber_delta=1.0,
 ):
     """Return ``(dV/dpositions, valid[K], reason_code[K])``.
 
@@ -462,14 +518,22 @@ def energy_and_grad(
     reverse-mode history tape).  Inactive, invalid and nonfinite-gradient
     references contribute exactly zero.  Empty banks are valid inputs.  The
     noise/zero-weight gate suppresses energy, not structural score validity.
-    ``mode='attract'`` returns exactly the negated gradient (ascent on the
-    same potential, pulling predictions toward the references); validity,
-    reason codes and all gates are unchanged.
+    Gaussian ``mode='attract'`` returns exactly the negated existing gradient.
+    Pseudo-Huber attraction returns +grad(U), for descent under the sampler's
+    negative timestep. Selectors must be static configuration under JIT;
+    the numerical transition multiplier may also be a scalar array.
+    Repulsion ignores these attraction-only settings. Structural validity,
+    reason codes and gates are otherwise unchanged.
     """
     metric = _metric_name(metric)
     if mode not in ("repel", "attract"):
         raise ValueError(f"Unknown bias mode: {mode!r}.")
-    direction = 1.0 if mode == "repel" else -1.0
+    if attraction_potential not in ("gaussian", "pseudo_huber"):
+        raise ValueError(f"Unknown attraction_potential: {attraction_potential!r}.")
+    pseudo_huber = mode == "attract" and attraction_potential == "pseudo_huber"
+    if pseudo_huber and metric != "bisymrmsd":
+        raise ValueError("pseudo_huber attraction requires metric=bisymrmsd.")
+    direction = 1.0 if mode == "repel" or pseudo_huber else -1.0
     positions = jnp.asarray(positions)
     references = jnp.asarray(references)
     reference_atom_masks = jnp.asarray(reference_atom_masks)
@@ -497,6 +561,11 @@ def energy_and_grad(
     gate = (noise_level > bias_tmin) & (weight > 0)
     safe_width = jnp.where(jnp.isfinite(width) & (width > 0), width, 1)
     safe_weight = jnp.where(jnp.isfinite(weight), weight, 0)
+    if pseudo_huber:
+        delta = jnp.asarray(attraction_huber_delta, dtype=dtype)
+        delta_ok = jnp.isfinite(delta) & (delta > 0)
+        parameter_ok &= delta_ok
+        safe_delta = jnp.where(delta_ok, delta, 1)
 
     def reference_step(accumulated, inputs):
         reference, reference_mask, enabled = inputs
@@ -508,6 +577,10 @@ def energy_and_grad(
 
                 def usable_energy():
                     if metric == "bisymrmsd":
+                        if pseudo_huber:
+                            return pseudo_huber_energy(
+                                result["min_msd"], safe_width, safe_weight,
+                                safe_delta)
                         return safe_weight * jnp.exp(
                             -result["min_msd"] / (2 * jnp.square(safe_width)))
                     return safe_weight * result["smooth_score"]

@@ -30,7 +30,9 @@ mapped residues must match the query's one-letter sequence, using the standard
 20 amino acids plus SEC/U, PYL/O, UNK/X and MSE/M. Other modifications require
 allowSequenceMismatch=True, as do intentional substitutions. This check applies
 even to unresolved residues. Missing reference or target CA atoms are excluded,
-not assigned valid zero coordinates. B factors and occupancies are not used.
+not assigned valid zero coordinates. Manifest references are assumed to be AF
+predictions: their own raw CA B factors are pLDDT and must exceed plddt_min.
+Embedded templates retain their existing confidence-independent behavior.
 """
 
 from __future__ import annotations
@@ -42,6 +44,8 @@ import numbers
 from pathlib import Path
 
 import numpy as np
+
+from alphafold3.model import reference_confidence
 
 
 _AMINO_ACIDS = dict(zip(
@@ -58,11 +62,19 @@ _PROTEIN_CHAIN = 'polypeptide(L)'
 
 @dataclasses.dataclass(frozen=True)
 class ExternalReferences:
-  """Fixed CA coordinates; arrays returned by the loader are also read-only."""
+  """Fixed CA coordinates; arrays returned by the loader are also read-only.
+
+  positions retains all coordinate-covered CA atoms, including low-confidence
+  ones. residue_mask is the final reliable support; coordinate_mask records
+  coverage before gating. Embedded templates have identical coverage/support.
+  """
 
   positions: np.ndarray  # float32 [reference, token, atom, xyz]
   residue_mask: np.ndarray  # bool [reference, token]
   names: tuple[str, ...]
+  diagnostics: tuple[dict, ...] = ()
+  # Geometry coverage before confidence gating; None for legacy direct objects.
+  coordinate_mask: np.ndarray | None = None
 
 
 def _object(value, required: set[str], optional: set[str], where: str) -> None:
@@ -193,9 +205,13 @@ def _target_ca_slots(example: dict):
   return ca_slots, protein_chains, atom_mask.shape
 
 
-def _parse_structure(path: Path):
+def _parse_structure(path: Path, *, text: str | None = None):
   """Import native AF3 only when a validated manifest actually needs parsing."""
-  return _parse_mmcif(path.read_text(encoding='utf-8'))
+  if text is None:
+    text = path.read_text(encoding='utf-8')
+  return _parse_mmcif(
+      reference_confidence.parsing_text(text)
+  )
 
 
 def _parse_mmcif(mmcif: str):
@@ -300,9 +316,18 @@ def combine_references(*groups: ExternalReferences | None):
     raise ValueError('Fixed reference sources have incompatible target layouts.')
   positions = np.concatenate([group.positions for group in groups], axis=0)
   residue_mask = np.concatenate([group.residue_mask for group in groups], axis=0)
+  coordinate_mask = np.concatenate([
+      group.residue_mask if group.coordinate_mask is None else group.coordinate_mask
+      for group in groups
+  ], axis=0)
   positions.setflags(write=False)
   residue_mask.setflags(write=False)
-  return ExternalReferences(positions, residue_mask, names)
+  coordinate_mask.setflags(write=False)
+  return ExternalReferences(
+      positions, residue_mask, names,
+      diagnostics=tuple(record for group in groups for record in group.diagnostics),
+      coordinate_mask=coordinate_mask,
+  )
 
 
 def _reference_tables(parsed, requested_chains: set[str], where: str):
@@ -337,17 +362,21 @@ def _reference_tables(parsed, requested_chains: set[str], where: str):
 
 
 def load_external_references(
-    manifest_path: str | Path, example: dict, fold_input
+    manifest_path: str | Path, example: dict, fold_input, *, plddt_min=60.
 ) -> ExternalReferences:
   """Load references in manifest order, without creating or changing templates.
 
   Relative mmcifPath values resolve against the manifest's directory. Only the
   first mmCIF model is used (native ModelID.FIRST, not necessarily model ID 1).
-  Each reference must retain >=3 observed, non-collinear mapped CA positions
+  Each reference must retain >=3 reliable, non-collinear mapped CA positions
   (centered coordinate rank >=2) in active protein target CA slots. The caller
   must revalidate geometry after any subsequent fit-chain masking.
+  Every manifest reference is assumed to be an AlphaFold prediction. Its own
+  observed mapped CA confidence must be explicitly finite in 0..100 and strictly
+  greater than plddt_min (default 60); coordinate coverage is recorded separately.
 
   Raises:
+    ReferenceConfidenceError: Missing/invalid own CA confidence or cutoff.
     ValueError: Invalid schema, mapping, sequence, target or reference geometry.
     OSError: A manifest or mmCIF file could not be read.
     ImportError: The native AF3 parser is unavailable.
@@ -359,19 +388,27 @@ def load_external_references(
       parse_constant=_reject_json_constant,
   )
   _validate_manifest(manifest)
+  plddt_min = reference_confidence.validate_cutoff(plddt_min)
+  confidence_texts = {}
 
   def parse_reference(reference):
     path = Path(reference['mmcifPath'])
     if not path.is_absolute():
       path = manifest_path.parent / path
-    return _parse_structure(path)
+    text = path.read_text(encoding='utf-8')
+    confidence_texts[reference['name']] = text
+    return _parse_structure(path, text=text)
 
   return _load_mapped_references(
-      manifest['references'], example, fold_input, parse_reference
+      manifest['references'], example, fold_input, parse_reference,
+      confidence_texts=confidence_texts, plddt_min=plddt_min,
   )
 
 
-def _load_mapped_references(references, example, fold_input, parse_reference):
+def _load_mapped_references(
+    references, example, fold_input, parse_reference, *,
+    confidence_texts=None, plddt_min=60.,
+):
   """Shared mapping, sequence, target-availability and geometry validation."""
   ca_slots, protein_chains, dense_shape = _target_ca_slots(example)
   query_chains = {}
@@ -384,6 +421,8 @@ def _load_mapped_references(references, example, fold_input, parse_reference):
       (len(references), *dense_shape, 3), dtype=np.float32
   )
   residue_mask = np.zeros(positions.shape[:2], dtype=np.bool_)
+  coordinate_mask = np.zeros_like(residue_mask)
+  diagnostics = []
   for ri, reference in enumerate(references):
     where = f'reference {reference["name"]!r}'
     # Check full-query bounds before loading the native parser.
@@ -399,7 +438,8 @@ def _load_mapped_references(references, example, fold_input, parse_reference):
     residues, ca_atoms = _reference_tables(
         parsed, {m['referenceChain'] for m in reference['chains']}, where
     )
-    observed = []
+    mapped_keys = set()
+    mapped_slots = []
     for mapping in reference['chains']:
       query_id = mapping['queryChain']
       reference_id = mapping['referenceChain']
@@ -413,6 +453,8 @@ def _load_mapped_references(references, example, fold_input, parse_reference):
               f'{where}: referenceIndices out of bounds for {reference_id!r}.'
           )
         residue = chain_residues[rj]
+        key = (reference_id, residue['res_id'])
+        mapped_keys.add(key)
         letter = _AMINO_ACIDS.get(residue['res_name'])
         if (
             not mapping.get('allowSequenceMismatch', False)
@@ -424,7 +466,7 @@ def _load_mapped_references(references, example, fold_input, parse_reference):
               f' ({residue["res_name"]}); intentional substitutions or'
               ' nonstandard residues require allowSequenceMismatch=true.'
           )
-        xyz = ca_atoms.get((reference_id, residue['res_id']))
+        xyz = ca_atoms.get(key)
         if xyz is None:
           continue  # Unresolved or resolved residue lacking CA.
         with np.errstate(over='ignore', invalid='ignore'):
@@ -440,16 +482,48 @@ def _load_mapped_references(references, example, fold_input, parse_reference):
         token, atom = slot
         positions[ri, token, atom] = xyz
         residue_mask[ri, token] = True
-        observed.append(xyz)
+        coordinate_mask[ri, token] = True
+        mapped_slots.append((key, token, atom))
+    context = ''
+    if confidence_texts is not None:
+      keep, record = reference_confidence.assess(
+          confidence_texts[reference['name']], parsed, mapped_keys,
+          cutoff=plddt_min, where=where,
+      )
+      for key, token, _ in mapped_slots:
+        residue_mask[ri, token] = keep[key]
+      record = dict(
+          record, name=reference['name'],
+          coordinate_coverage=int(coordinate_mask[ri].sum()),
+          reliable_coordinate_coverage=int(residue_mask[ri].sum()),
+      )
+      diagnostics.append(record)
+      context = (
+          f' after own CA pLDDT > {plddt_min:g}'
+          f' ({record["coordinate_coverage"]} coordinate-covered,'
+          f' {record["reliable_coordinate_coverage"]} reliable,'
+          f' {record["excluded_low_confidence"]} low-confidence excluded)'
+      )
+    observed = [
+        positions[ri, token, atom]
+        for _, token, atom in mapped_slots if residue_mask[ri, token]
+    ]
     if len(observed) < 3:
-      raise ValueError(f'{where}: need at least 3 observed mapped CA positions.')
+      raise ValueError(
+          f'{where}: need at least 3 observed mapped CA positions{context}.'
+      )
     xyz = np.asarray(observed, dtype=np.float64)
     if np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2:
-      raise ValueError(f'{where}: mapped CA positions are collinear (rank < 2).')
+      raise ValueError(
+          f'{where}: mapped CA positions are collinear (rank < 2){context}.'
+      )
   positions.setflags(write=False)
   residue_mask.setflags(write=False)
+  coordinate_mask.setflags(write=False)
   return ExternalReferences(
       positions=positions,
       residue_mask=residue_mask,
       names=tuple(r['name'] for r in references),
+      diagnostics=tuple(diagnostics),
+      coordinate_mask=coordinate_mask,
   )

@@ -494,6 +494,17 @@ _BIAS_MODE = flags.DEFINE_string(
     ' e.g. to amplify a discovered conformation or pose. Attraction uses fixed'
     ' references only and requires --bias_history=false.',
 )
+_ATTRACTION_POTENTIAL = flags.DEFINE_enum(
+    'attraction_potential', 'gaussian', ['gaussian', 'pseudo_huber'],
+    'Attraction potential; pseudo_huber requires bisymrmsd and an attraction'
+    ' role. Repulsion remains Gaussian.',
+)
+_ATTRACTION_HUBER_DELTA = flags.DEFINE_float(
+    'attraction_huber_delta', 1.0,
+    'Positive finite dimensionless transition multiplier for pseudo_huber:'
+    ' transition distance = multiplier * (sigma + diffusion noise level).'
+    ' Unused for Gaussian attraction.',
+)
 _CUT_RMSD = flags.DEFINE_float(
     'cut_rmsd',
     0.5,
@@ -506,7 +517,10 @@ _CUT_RMSD = flags.DEFINE_float(
 _PLDDT_MIN = flags.DEFINE_float(
     'plddt_min',
     60.0,
-    'Minimum pLDDT threshold for applying biasing forces to residues.',
+    'Strict pLDDT cutoff for generated history and each external manifest'
+    ' reference independently. Manifest references are assumed AlphaFold'
+    ' predictions with CA pLDDT in the B-factor field (finite 0..100).'
+    ' Embedded templates are not confidence-filtered.',
     lower_bound=0.0,
 )
 
@@ -527,6 +541,12 @@ def _validate_repulsion_options() -> str:
       bias_history=_BIAS_HISTORY, bias_mode=_BIAS_MODE,
       bias_weight=_BIAS_WEIGHT, bias_sigma=_BIAS_SIGMA,
   ))
+  if any(value is not None for value in (
+      _REPULSION_REFERENCES.value, _ATTRACT_REFERENCES.value,
+      _REPEL_REFERENCES.value)):
+    cutoff = _PLDDT_MIN.value
+    if not np.isfinite(cutoff) or not 0. <= cutoff <= 100.:
+      raise ValueError('--plddt_min must be finite in 0..100 for external references.')
   metric = _REPULSION_METRIC.value
   if metric == 'biSymRMSD':
     metric = 'bisymrmsd'
@@ -536,6 +556,23 @@ def _validate_repulsion_options() -> str:
   history_admission.validate_cutoff(_CUT_RMSD.value)
   if _BIAS_MODE.value not in ('repel', 'attract'):
     raise ValueError(f'Unknown --bias_mode: {_BIAS_MODE.value!r}.')
+  potential = _ATTRACTION_POTENTIAL.value
+  if potential not in ('gaussian', 'pseudo_huber'):
+    raise ValueError(f'Unknown --attraction_potential: {potential!r}.')
+  if potential == 'pseudo_huber':
+    if metric != 'bisymrmsd':
+      raise ValueError(
+          '--attraction_potential=pseudo_huber requires --repulsion_metric=bisymrmsd.')
+    has_attraction = (
+        _ATTRACT_REFERENCES.value is not None
+        if dual_enabled else _BIAS_MODE.value == 'attract')
+    if not has_attraction:
+      raise ValueError(
+          'pseudo_huber requires an attraction role: use --bias_mode=attract'
+          ' with --bias_history=false, or --attract_references in dual mode.')
+    delta = _ATTRACTION_HUBER_DELTA.value
+    if not np.isfinite(delta) or delta <= 0:
+      raise ValueError('--attraction_huber_delta must be positive and finite.')
   if not dual_enabled and _BIAS_MODE.value == 'attract' and _BIAS_HISTORY.value:
     raise ValueError(
         '--bias_mode=attract requires --bias_history=false: attraction to a'
@@ -690,6 +727,8 @@ def make_model_config(
     pocket_falloff: float = 4.0,
     bias_mode: str = 'repel',
     return_cluster_features: bool = False,
+    attraction_potential: str = 'gaussian',
+    attraction_huber_delta: float = 1.0,
 ) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
   if repulsion_metric == 'biSymRMSD':
@@ -698,6 +737,15 @@ def make_model_config(
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
   if bias_mode not in ('repel', 'attract'):
     raise ValueError(f'Unknown bias mode: {bias_mode!r}.')
+  if attraction_potential not in ('gaussian', 'pseudo_huber'):
+    raise ValueError(f'Unknown attraction_potential: {attraction_potential!r}.')
+  if attraction_potential == 'pseudo_huber':
+    if repulsion_metric != 'bisymrmsd':
+      raise ValueError('pseudo_huber attraction requires repulsion_metric=bisymrmsd.')
+    if not np.isfinite(attraction_huber_delta) or attraction_huber_delta <= 0:
+      raise ValueError('attraction_huber_delta must be positive and finite.')
+  # A config has no reference payload. Role validation belongs to the CLI and
+  # sampler, where a dual attraction bank is distinguishable from repel-only.
   if not np.isfinite(repulsion_lddt_softness) or repulsion_lddt_softness <= 0:
     raise ValueError('repulsion_lddt_softness must be positive and finite.')
   if pocket_source not in ('reference', 'noisy', 'combined'):
@@ -727,6 +775,8 @@ def make_model_config(
   config.pocket_radius = pocket_radius
   config.pocket_falloff = pocket_falloff
   config.bias_mode = bias_mode
+  config.attraction_potential = attraction_potential
+  config.attraction_huber_delta = attraction_huber_delta
   return config
 
 
@@ -1023,6 +1073,7 @@ def predict_structure(
             softness=_REPULSION_LDDT_SOFTNESS.value,
             source=_POCKET_SOURCE.value, radius=_POCKET_RADIUS.value,
             falloff=_POCKET_FALLOFF.value,
+            plddt_min=ca_plddt_min,
         )
         for role, count, weight in zip(
             reference_bank.roles, reference_bank.normalization_counts,
@@ -1070,6 +1121,8 @@ def predict_structure(
             history_admission_cutoff=_CUT_RMSD.value,
             source=_POCKET_SOURCE.value, radius=_POCKET_RADIUS.value,
             falloff=_POCKET_FALLOFF.value,
+            **({'plddt_min': ca_plddt_min}
+               if _REPULSION_REFERENCES.value is not None else {}),
         )
         print('Pocket guidance enabled: source=' + _POCKET_SOURCE.value
               + '; n_smooth is unused (spatial taper replaces sequence smoothing).')
@@ -1119,6 +1172,8 @@ def predict_structure(
             history_admission_metric=_HISTORY_ADMISSION_METRIC.value,
             history_admission_restrict=_BIAS_RESTRICT.value,
             history_admission_cutoff=_CUT_RMSD.value,
+            **({'plddt_min': ca_plddt_min}
+               if _REPULSION_REFERENCES.value is not None else {}),
         )
       reference_bank.validate_layout(example)
       result = model_runner.run_inference(
@@ -1139,8 +1194,8 @@ def predict_structure(
           *reference_bank.diagnostics[diagnostic_start:], *scores
       ]
     elif use_external_bank:
-      # External coverage is independent of prediction confidence. Confidence
-      # masks only apply to generated history, never experimental B-factors.
+      # Each manifest reference uses its OWN CA confidence, not this run's.
+      # Manifest B factors are assumed pLDDT; embedded templates remain unfiltered.
       fit_mask = bias.create_fit_mask(
           example, fit_all, fit_chain, bias.init_plddt_mask(example)
       )
@@ -1148,7 +1203,8 @@ def predict_structure(
         fixed = None
         if _REPULSION_REFERENCES.value is not None:
           fixed = external_references.load_external_references(
-              _REPULSION_REFERENCES.value, example, fold_input
+              _REPULSION_REFERENCES.value, example, fold_input,
+              plddt_min=ca_plddt_min,
           )
         if _REPULSION_FROM_TEMPLATES.value:
           template_fixed = external_references.load_template_references(
@@ -1163,6 +1219,7 @@ def predict_structure(
             fit_mask=fit_mask, external=fixed,
             history_enabled=_BIAS_HISTORY.value,
         )
+        reference_bank.diagnostics = list(getattr(fixed, 'diagnostics', ()))
         if fixed is not None:
           for name, coverage in zip(
               fixed.names, fixed.residue_mask, strict=True
@@ -1183,6 +1240,7 @@ def predict_structure(
       if seed_index == 0:
         plddt_mask = bias.create_plddt_mask(example, result, ca_plddt_min)
       reference_bank.add_seed(result, plddt_mask)
+      repulsion_diagnostics = list(reference_bank.diagnostics)
     else:
       # Preserve the original history-only path when no new options are used.
       if not bias_positions_list:
@@ -1862,6 +1920,10 @@ def main(_):
             pocket_radius=_POCKET_RADIUS.value,
             pocket_falloff=_POCKET_FALLOFF.value,
             bias_mode=_BIAS_MODE.value,
+            **(dict(
+                attraction_potential=_ATTRACTION_POTENTIAL.value,
+                attraction_huber_delta=_ATTRACTION_HUBER_DELTA.value,
+            ) if _ATTRACTION_POTENTIAL.value != 'gaussian' else {}),
         ),
         device=devices[_GPU_DEVICE.value],
         model_dir=pathlib.Path(MODEL_DIR.value),

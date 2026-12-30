@@ -238,6 +238,8 @@ class Model(hk.Module):
     pocket_radius: float = 6.0
     pocket_falloff: float = 4.0
     bias_mode: str = 'repel'
+    attraction_potential: str = 'gaussian'
+    attraction_huber_delta: float = 1.0
 
   def __init__(self, config: Config, name: str = 'diffuser'):
     super().__init__(name=name)
@@ -306,6 +308,11 @@ class Model(hk.Module):
       )
     if dual_reference_sets is not None:
       ligand_kwargs['dual_reference_sets'] = dual_reference_sets
+    if getattr(self.config, 'attraction_potential', 'gaussian') != 'gaussian':
+      ligand_kwargs.update(
+          attraction_potential=self.config.attraction_potential,
+          attraction_huber_delta=getattr(self.config, 'attraction_huber_delta', 1.0),
+      )
     sample = diffusion_head.sample(
         denoising_step=denoising_step,
         batch=batch,

@@ -332,6 +332,9 @@ def sample(
     pocket_reference_weights: jnp.ndarray | None = None,
     bias_mode: str = 'repel',
     dual_reference_sets: tuple | None = None,
+    *,
+    attraction_potential: str = 'gaussian',
+    attraction_huber_delta: float = 1.0,
 ) -> dict[str, jnp.ndarray]:
   """Sample using denoiser on batch.
 
@@ -352,11 +355,24 @@ def sample(
     (num_samples, num_tokens, max_atoms_per_token)
   """
 
+  if repulsion_metric == 'biSymRMSD':
+    repulsion_metric = 'bisymrmsd'
   if repulsion_metric not in ('ca_rmsd', 'bisymrmsd', 'lddt_pli'):
     raise ValueError(f'Unknown repulsion metric: {repulsion_metric!r}.')
   if bias_mode not in ('repel', 'attract'):
     raise ValueError(f'Unknown bias mode: {bias_mode!r}.')
   dual_enabled = dual_reference_sets is not None
+  attraction_kwargs = {}
+  if attraction_potential != 'gaussian':
+    has_attraction = (
+        len(dual_reference_sets) == 2 and dual_reference_sets[0] is not None
+        if dual_enabled else bias_mode == 'attract')
+    dual_guidance.validate_attraction_options(
+        attraction_potential, attraction_huber_delta, metric=repulsion_metric,
+        has_attraction=has_attraction)
+    attraction_kwargs = dict(
+        attraction_potential=attraction_potential,
+        attraction_huber_delta=attraction_huber_delta)
   if not dual_enabled and (repulsion_metric != 'ca_rmsd' or pocket_bias_enabled) and (
       reference_atom_mask is None or ligand_metric_context is None
   ):
@@ -403,7 +419,7 @@ def sample(
           ca_mask=ca_mask, chain_id=chain_id, n_smooth=n_smooth,
           pocket_enabled=pocket_bias_enabled, source=pocket_source,
           radius=pocket_radius, falloff=pocket_falloff,
-          softness=repulsion_lddt_softness)
+          softness=repulsion_lddt_softness, **attraction_kwargs)
       base_grad = grad
       net_grad = attract_grad + repel_grad
     elif pocket_bias_enabled:
@@ -413,6 +429,7 @@ def sample(
           bias_sigma, bias_weight, bias_tmin, repulsion_lddt_softness,
           reference_weights=pocket_reference_weights, source=pocket_source,
           radius=pocket_radius, falloff=pocket_falloff, mode=bias_mode,
+          **attraction_kwargs,
       )
       grad += pocket_grad
       reason_counts += jax.nn.one_hot(
@@ -440,6 +457,7 @@ def sample(
           ligand_metric_context, repulsion_metric, noise_level,
           bias_sigma, bias_weight, bias_tmin, repulsion_lddt_softness,
           mode=bias_mode,
+          **attraction_kwargs,
       )
       grad += ligand_grad
       reason_counts += jax.nn.one_hot(
